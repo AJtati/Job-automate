@@ -1,7 +1,8 @@
 import type { ApplicationAnalysis, JobInput } from "./application_engine";
 import { buildGroundedSummary, applyUserInstructionsToSummary, applyUserInstructionsToCoverLetter, rankExperienceForJob } from "./application_engine";
 import type { CandidateProfile, WorkExperience } from "./profiles_manager";
-import { sanitizeAndCategorizeSkills } from "./taxonomy";
+import { detectProfessionDomain, sanitizeAndCategorizeSkills } from "./taxonomy";
+import { certificationInstructions, containsResumeTerm, matchesResumeOmission, omitFromSkills, omitSponsorshipDisclosureFromCoverLetter, resumeOmissions, summaryFormat, summarySentences } from "./resume_instructions";
 
 const TOKENS = {
   header: "%%CANDIDATE_HEADER%%",
@@ -308,6 +309,23 @@ export function detectLanguageDeterministically(text?: string, candidateCountry?
   return "en";
 }
 
+export const ATS_FONT_BLOCK = String.raw`\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[T1]{fontenc}
+\else
+  \usepackage{fontspec}
+  \setmainfont{lmroman10-regular.otf}[
+    BoldFont=lmroman10-bold.otf,
+    ItalicFont=lmroman10-italic.otf,
+    BoldItalicFont=lmroman10-bold.otf,
+    BoldItalicFeatures={FakeSlant=0.2},
+    SmallCapsFont=lmromancaps10-regular.otf,
+    Kerning=Off,
+    Ligatures={TeX,NoCommon}
+  ]
+\fi
+`;
+
 export function createLocalizedBackbone(lang: SupportedLanguage = "en"): string {
   const pack = LANGUAGE_PACKS[lang] || LANGUAGE_PACKS.en;
   return String.raw`\documentclass[a4paper,10pt]{article}
@@ -318,7 +336,7 @@ export function createLocalizedBackbone(lang: SupportedLanguage = "en"): string 
 \usepackage[${pack.babel}]{babel}
 \usepackage{tabularx}
 \usepackage{needspace}
-\ifx\pdfgentounicode\undefined\else
+${ATS_FONT_BLOCK}\ifx\pdfgentounicode\undefined\else
   \input{glyphtounicode}
   \pdfgentounicode=1
 \fi
@@ -347,14 +365,14 @@ export function createLocalizedBackbone(lang: SupportedLanguage = "en"): string 
 \resumeSubHeadingListStart
 %%WORK_EXPERIENCE%%
 \resumeSubHeadingListEnd
+%%PROJECTS%%
 \section{${pack.skillsTitle}}
 %%TECHNICAL_SKILLS%%
-%%PROJECTS%%
+%%CERTIFICATIONS%%
 \section{${pack.educationTitle}}
 \resumeSubHeadingListStart
 %%EDUCATION%%
 \resumeSubHeadingListEnd
-%%CERTIFICATIONS%%
 \end{document}
 `;
 }
@@ -416,7 +434,7 @@ export function header(profile: CandidateProfile, role: string): string {
     links.push(`\\href{${safeUrl(profile.portfolio)}}{Portfolio}`);
   }
 
-  return `\\begin{center}\n\\textbf{\\Huge \\scshape ${escapeLatex(profile.name)}} \\\\ \\vspace{3pt}\n\\textbf{\\large ${escapeLatex(role)}} \\\\ \\vspace{3pt}\n\\small ${links.join(" $|$ ")}\n\\end{center}`;
+  return `\\begin{center}\n\\textbf{\\Huge \\scshape ${escapeLatex(profile.name)}} \\\\ \\vspace{3pt}\n\\textbf{\\large ${escapeLatex(role)}} \\\\ \\vspace{3pt}\n\\small ${links.join(" | ")}\n\\end{center}`;
 }
 
 export function formatDateRange(startDate?: string, endDate?: string): string {
@@ -430,12 +448,13 @@ export function hasWorkExperienceEvidence(item: Partial<WorkExperience>): boolea
   );
 }
 
-function experience(profile: CandidateProfile, analysis: ApplicationAnalysis, lang: SupportedLanguage = "en"): string {
+function experience(profile: CandidateProfile, analysis: ApplicationAnalysis, lang: SupportedLanguage = "en", keepDraftOrder = false): string {
   const pack = LANGUAGE_PACKS[lang] || LANGUAGE_PACKS.en;
   const validExp = (profile.experience || []).filter(hasWorkExperienceEvidence);
   if (!validExp.length) return "";
 
-  return rankExperienceForJob(validExp, analysis).map(item => {
+  const ordered = keepDraftOrder ? validExp : rankExperienceForJob(validExp, analysis);
+  return ordered.map(item => {
     const validBullets = (item.bullets || []).filter(b => b && b.trim().length > 0);
     const bullets = validBullets.map(bullet => `  \\resumeItem{${escapeLatex(bullet)}}`).join("\n");
     const bulletBlock = validBullets.length > 0 ? `\n\\resumeItemListStart\n${bullets}\n\\resumeItemListEnd` : "";
@@ -453,7 +472,7 @@ function projects(profile: CandidateProfile): string {
     const validBullets = (project.bullets || []).filter(b => b && b.trim().length > 0);
     const bullets = validBullets.map(bullet => `  \\resumeItem{${escapeLatex(bullet)}}`).join("\n");
     const bulletBlock = validBullets.length > 0 ? `\n\\resumeItemListStart\n${bullets}\n\\resumeItemListEnd` : "";
-    return `\\resumeProjectHeading{\\textbf{${escapeLatex(project.name)}} $|$ \\emph{${escapeLatex(project.tools)}}}{${escapeLatex(project.category || "")}}${bulletBlock}`;
+    return `\\resumeProjectHeading{\\textbf{${escapeLatex(project.name)}} | \\emph{${escapeLatex(project.tools)}}}{${escapeLatex(project.category || "")}}${bulletBlock}`;
   }).join("\n");
   return `\\section{Technical Projects}\n\\resumeSubHeadingListStart\n${rows}\n\\resumeSubHeadingListEnd`;
 }
@@ -474,6 +493,7 @@ function formatCategoryLabel(key: string): string {
     backend: "Backend \\& Architecture",
     database: "Databases \\& Storage",
     databases: "Databases \\& Storage",
+    professional: "Professional Skills",
     mobile: "Mobile Development",
     data: "Data Engineering \\& ML",
     testing: "Testing \\& QA",
@@ -487,11 +507,24 @@ function formatCategoryLabel(key: string): string {
     .replace(/&/g, "\\&");
 }
 
-function skills(profile: CandidateProfile, analysis: ApplicationAnalysis, lang: SupportedLanguage = "en"): string {
+function renderSkillRows(rows: Array<[string, string[]]>): string {
+  if (!rows.length) return "";
+  const skillLines = rows.map(([label, values]) => `\\textbf{${label}}{: ${values.map(escapeLatex).join(", ")}}`).join(" \\\\\n    ");
+  return `\\begin{itemize}[leftmargin=0.15in, label={}]\n  \\small{\\item{\n    ${skillLines}\n  }}\n\\end{itemize}`;
+}
+
+function skills(profile: CandidateProfile, analysis: ApplicationAnalysis, lang: SupportedLanguage = "en", omit?: (text: string) => boolean): string {
   const pack = LANGUAGE_PACKS[lang] || LANGUAGE_PACKS.en;
   const matched = new Set((analysis.matchedKeywords || []).map(item => (item || "").toLowerCase()));
   // Run self-healing taxonomy sanitization to guarantee clean categorization
-  const s = sanitizeAndCategorizeSkills((profile.skills as Record<string, string[]>) || {});
+  const skillDomain = profile.domain || detectProfessionDomain(profile.headline, profile.summary, profile.skills as Record<string, string[]>);
+  const s = sanitizeAndCategorizeSkills((profile.skills as Record<string, string[]>) || {}, skillDomain);
+  if (omit) {
+    for (const [category, entries] of Object.entries(s)) {
+      if (omit(category)) delete s[category];
+      else s[category] = [...new Set(entries.map(skill => omitFromSkills(skill, omit)).filter(Boolean))];
+    }
+  }
 
   const headlineLower = (profile.headline || "").toLowerCase();
   const isDevOpsOrCloud = /devops|cloud|platform|sre|infrastructure|kubernetes|sysadmin/i.test(headlineLower);
@@ -551,13 +584,13 @@ function skills(profile: CandidateProfile, analysis: ApplicationAnalysis, lang: 
     label,
     [...values].filter(Boolean).sort((a, b) => Number(matched.has((b || "").toLowerCase())) - Number(matched.has((a || "").toLowerCase())))
   ]) as Array<[string, string[]]>;
-  const skillLines = ordered.map(([label, values]) => `\\textbf{${label}}{: ${values.map(escapeLatex).join(", ")}}`).join(" \\\\\n    ");
-  return `\\begin{itemize}[leftmargin=0.15in, label={}]\n  \\small{\\item{\n    ${skillLines}\n  }}\n\\end{itemize}`;
+  return renderSkillRows(ordered);
 }
 
 export function cleanEducationItem(item: {
   degree?: string;
   institution?: string;
+  location?: string;
   startDate?: string;
   endDate?: string;
   details?: string;
@@ -573,7 +606,7 @@ export function cleanEducationItem(item: {
   let institution = (item.institution || "").trim();
   let startDate = (item.startDate || "").trim();
   let endDate = (item.endDate || "").trim();
-  let details = (item.details || "").trim();
+  let details = (item.details || item.location || "").trim();
 
   // 1. Extract dates from institution or degree if missing or embedded
   const dateRangeRegex = /\b(?:19|20)\d{2}\s*(?:--|–|—|-|to)\s*(?:(?:19|20)\d{2}|present)\b/i;
@@ -670,8 +703,12 @@ export function cleanEducationItem(item: {
   };
 }
 
-function education(profile: CandidateProfile): string {
+function education(profile: CandidateProfile, keepDraftText = false): string {
   return (profile.education || []).map(rawItem => {
+    if (keepDraftText) {
+      const { institution, degree, location, details, startDate, endDate } = rawItem;
+      return `\\resumeSubheading{${escapeLatex(institution)}}{${escapeLatex(details || location || "")}}{${escapeLatex(degree)}}{${escapeLatex(formatDateRange(startDate, endDate))}}`;
+    }
     const item = cleanEducationItem(rawItem);
     const institution = item.institution || "University";
     const degree = item.degree || "Degree";
@@ -684,19 +721,29 @@ function education(profile: CandidateProfile): string {
 function certifications(profile: CandidateProfile, lang: SupportedLanguage = "en"): string {
   const pack = LANGUAGE_PACKS[lang] || LANGUAGE_PACKS.en;
   if (!profile.certifications?.length) return "";
-  const text = profile.certifications.map(item => [item.name, item.issuer, item.year].filter(Boolean).map(escapeLatex).join(", ")).join(" $|$ ");
-  return `\\section{${pack.certificationsTitle}}\n\\begin{itemize}[leftmargin=0.15in,label={}]\\small{\\item{${text}}}\\end{itemize}`;
+  const items = profile.certifications.filter(item => item.name?.trim()).map(item =>
+    `\\resumeItem{${[item.name, item.issuer, item.year].filter(Boolean).map(escapeLatex).join(", ")}}`
+  );
+  return items.length ? `\\section{${pack.certificationsTitle}}\n\\resumeItemListStart\n${items.join("\n")}\n\\resumeItemListEnd` : "";
 }
 
-export function formatSummary(summaryText: string): string {
+export function formatSummary(summaryText: string, format?: ReturnType<typeof summaryFormat>, lang: SupportedLanguage = "en"): string {
   if (!summaryText || !summaryText.trim()) return "";
   const trimmed = summaryText.trim();
+  if (format === "bullets") {
+    const bullets = summarySentences(trimmed, lang).map(item => `\\resumeItem{${escapeLatex(item)}}`);
+    return `\\resumeItemListStart\n${bullets.join("\n")}\n\\resumeItemListEnd`;
+  }
+  if (format === "paragraph" && /(?:^|\n)\s*(?:[-*•–]\s+|\d+[.)]\s+)|•/.test(trimmed)) {
+    const sentences = summarySentences(trimmed, lang).map(item => /[.!?]$/.test(item) ? item : `${item}.`);
+    return `\\small{${escapeLatex(sentences.join(" "))}}`;
+  }
 
   // Clean bullet marks (•, \u2022, *, -) and normalize into a cohesive executive summary paragraph.
   // This guarantees all candidate profiles (DevOps, Dynamics, Healthcare, etc.) render consistent,
   // clean paragraph typography matching Harvard/Jake's ATS single-page standards.
   const cleanParagraph = trimmed
-    .replace(/(?:^|\n)\s*[•\-\*]\s*|(?<=[^•\-\*])\s*•\s*/g, " ")
+    .replace(/(?:^|\n)\s*(?:[•\-*–]\s*|\d+[.)]\s+)|\s*•\s*/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 
@@ -741,15 +788,25 @@ function normalizeBackboneSummaryToken(backbone: string): string {
   return backbone.replace(/\\small\{%%PROFILE_SUMMARY%%\}/g, TOKENS.summary);
 }
 
+const LEGACY_SYNTHETIC_FONT_BLOCK = /\\usepackage\{iftex\}\s*\\ifPDFTeX\s*\\usepackage\[T1\]\{fontenc\}\s*\\else\s*\\usepackage\{fontspec\}\s*\\setmainfont\{(?:lmroman10-regular\.otf|Latin Modern Roman)\}\s*\[(?=[^\]]*\bAutoFakeBold\b)[^\]]*\]\s*\\fi\r?\n/;
+
 export function upgradeLegacyAtsBackbone(backbone: string): string {
-  const normalized = normalizeBackboneSummaryToken(backbone);
+  const normalized = normalizeBackboneSummaryToken(backbone)
+    .replace(LEGACY_SYNTHETIC_FONT_BLOCK, () => ATS_FONT_BLOCK);
   for (const lang of Object.keys(LANGUAGE_PACKS) as SupportedLanguage[]) {
     const current = createLocalizedBackbone(lang);
-    const legacySans = current.replace(
-      "\\usepackage{needspace}\n",
-      `\\usepackage{needspace}\n${LEGACY_SANS_FONT_BLOCK}`
-    );
-    if (normalized === normalizeBackboneSummaryToken(current) || normalized === normalizeBackboneSummaryToken(legacySans)) {
+    const preFont = current.replace(ATS_FONT_BLOCK, "");
+    const previous = preFont.replace(`%%PROJECTS%%\n\\section{${LANGUAGE_PACKS[lang].skillsTitle}}\n%%TECHNICAL_SKILLS%%\n%%CERTIFICATIONS%%`,
+      `\\section{${LANGUAGE_PACKS[lang].skillsTitle}}\n%%TECHNICAL_SKILLS%%\n%%PROJECTS%%`).replace("\\end{document}", "%%CERTIFICATIONS%%\n\\end{document}");
+    const fontPackageAnchor = "\\usepackage{needspace}\n";
+    const templates = [
+      current,
+      preFont,
+      previous,
+      previous.replace(fontPackageAnchor, fontPackageAnchor + ATS_FONT_BLOCK),
+      ...[current, preFont, previous].map(template => template.replace(fontPackageAnchor, fontPackageAnchor + LEGACY_SANS_FONT_BLOCK)),
+    ];
+    if (templates.some(template => normalized === normalizeBackboneSummaryToken(template))) {
       return current;
     }
   }
@@ -837,50 +894,53 @@ export function cleanJobTitle(raw: string): string {
   return chosen;
 }
 
-export function getDisplayRole(profile: CandidateProfile, job?: JobInput, analysis?: ApplicationAnalysis): string {
-  const fallback = profile.headline || (profile.targetRoles && profile.targetRoles[0]) || "Senior Professional";
-  if (!job?.role) return fallback;
-
-  if (analysis && (analysis.verdict === "Poor fit" || analysis.provenance?.includes("Domain incompatibility") || analysis.overallScore <= 30)) {
-    return fallback;
-  }
-
-  const headline = (profile.headline || "").toLowerCase();
-  const rawRole = job.role || "";
-  const cleanedRole = cleanJobTitle(rawRole);
-  const roleLower = cleanedRole.toLowerCase();
-
-  // Incompatible domain guardrails: Never blindly impersonate another profession
-  const isDynamics = /dynamics|power\s*platform|dataverse|crm\b/i.test(headline);
-  const isDevops = /devops|platform\s*engineer|sre\b|kubernetes|infrastructure/i.test(headline);
-  const isQA = /\bqa\b|tester\b|quality\s*assurance|sdet\b/i.test(headline);
-
-  if (isDynamics && (/platform\s*engineer|sre\b|devops|qa\b|tester/i.test(roleLower) && !/dynamics|crm/i.test(roleLower))) {
-    return profile.headline || "Senior Dynamics Developer";
-  }
-  if (isDevops && (/dynamics|power\s*platform|crm\b|qa\b|tester/i.test(roleLower))) {
-    return profile.headline || "DevOps / Platform Engineer";
-  }
-  if (isQA && (/devops|platform\s*engineer|dynamics|crm/i.test(roleLower))) {
-    return profile.headline || "QA Automation Engineer";
-  }
-
-  // Seniority protection:
-  // If candidate is experienced (>= 2 positions recorded or experience spanning >= 2 years),
-  // NEVER demote them to "Trainee", "Junior", "Graduate", or "Apprentice" on their CV!
-  const hasSubstantialExperience = (profile.experience || []).length >= 2 || (profile.experience || []).some(e => {
+export function hasSubstantialExperience(profile: Pick<CandidateProfile, "experience">): boolean {
+  return (profile.experience || []).length >= 2 || (profile.experience || []).some(e => {
     const start = parseInt((e.startDate || "").match(/\b(19\d\d|20\d\d)\b/)?.[1] || "0", 10);
-    const now = new Date().getFullYear();
-    return start > 0 && (now - start >= 2);
+    return start > 0 && (new Date().getFullYear() - start >= 2);
   });
+}
 
-  let calibratedRole = cleanedRole;
-  if (hasSubstantialExperience) {
-    // Strip junior/trainee prefixes from the job title to preserve candidate's genuine seniority
-    calibratedRole = calibratedRole
-      .replace(/\b(?:trainee|junior|graduate|entry[- ]level|associate|apprentice)\s+/gi, "")
-      .trim();
+export function calibrateDesignationForCandidate(profile: CandidateProfile, rawTitle: string): string {
+  let title = cleanJobTitle(rawTitle);
+  if (!title) return "";
+
+  const recordedTitles = [profile.headline, ...(profile.experience || []).map(e => e.role)]
+    .filter(Boolean).join(" ");
+
+  if (hasSubstantialExperience(profile)) {
+    title = title.replace(/\b(?:trainee|junior|graduate|entry[- ]level|apprentice|intern)\b/gi, " ");
+    // Some occupations end in Associate. Drop it only as an entry-level prefix.
+    title = title.replace(/^\s*associate\s+(?=(?:software|cloud|platform|devops|engineer|developer|analyst|consultant)\b)/i, "");
   }
+
+  // Head and Director can be the occupation itself. Use the candidate's
+  // fallback title when removing the rank would leave only the department.
+  for (const titleNoun of ["head", "director", "chief"]) {
+    const word = new RegExp(`\\b${titleNoun}\\b`, "i");
+    if (word.test(title) && !word.test(recordedTitles)) return "";
+  }
+
+  for (const modifier of ["senior", "lead", "staff", "principal"]) {
+    const word = new RegExp(`\\b${modifier}\\b`, "i");
+    if (!word.test(recordedTitles)) {
+      if (modifier === "lead" && /\blead\s*$/i.test(title)) return "";
+      // Staff Nurse is a standard role, regardless of seniority.
+      const rank = modifier === "staff" ? /\bstaff\b(?!\s+nurse\b)/gi : new RegExp(word.source, "gi");
+      title = title.replace(rank, " ");
+    }
+  }
+
+  return title.replace(/\s+/g, " ").replace(/^[\s\-–—|/:]+|[\s\-–—|/:]+$/g, "");
+}
+
+export function getDisplayRole(profile: CandidateProfile, job?: JobInput, analysis?: ApplicationAnalysis): string {
+  const fallback = profile.headline || profile.experience?.find(item => item.role?.trim())?.role || profile.targetRoles?.[0] || "Professional";
+  if (!job?.role) return fallback;
+  const cleanedRole = cleanJobTitle(job.role);
+  if (!cleanedRole) return fallback;
+
+  const calibratedRole = calibrateDesignationForCandidate(profile, cleanedRole);
 
   if (!calibratedRole || calibratedRole.length < 3) {
     return fallback;
@@ -909,22 +969,27 @@ export function getDisplayRole(profile: CandidateProfile, job?: JobInput, analys
   return normalizedWords.join(" ");
 }
 
-function removeEmptyBackboneSection(backbone: string, sectionTitle: string, token: string): string {
+function removeEmptyBackboneSection(backbone: string, token: string): string {
   const tokenIndex = backbone.indexOf(token);
   if (tokenIndex < 0) return backbone;
 
-  const heading = `\\section{${sectionTitle}}`;
-  const sectionStart = backbone.lastIndexOf(heading, tokenIndex);
-  if (sectionStart < 0) return backbone;
+  const sectionPattern = /\\section\*?(?:\s*\[[^\]]*\])?\s*\{[^{}]*\}/g;
+  const heading = [...backbone.slice(0, tokenIndex).matchAll(sectionPattern)].at(-1);
+  if (!heading) return backbone;
 
-  const nextSection = backbone.indexOf("\\section{", tokenIndex + token.length);
-  const sectionEnd = nextSection < 0 ? backbone.length : nextSection;
+  const sectionStart = heading.index;
+  sectionPattern.lastIndex = tokenIndex + token.length;
+  const nextHeading = sectionPattern.exec(backbone)?.index ?? backbone.length;
+  const sectionEnd = Math.min(nextHeading, ...[TOKENS.projects, "\\end{document}"].map(marker => {
+    const index = backbone.indexOf(marker, tokenIndex + token.length);
+    return index < 0 ? backbone.length : index;
+  }));
   const section = backbone.slice(sectionStart, sectionEnd);
   const remaining = section
-    .replace(heading, "")
+    .replace(heading[0], "")
     .replace(token, "")
-    .replace(/\\resumeSubHeadingListStart/g, "")
-    .replace(/\\resumeSubHeadingListEnd/g, "")
+    .replace(/\\resumeSubHeadingList(?:Start|End)/g, "")
+    .replace(/\\begin\{itemize\}(?:\[[^\]]*\])?|\\end\{itemize\}/g, "")
     .trim();
   if (remaining) return backbone;
 
@@ -938,17 +1003,42 @@ export function renderTailoredResume(
   summary?: string,
   lang?: SupportedLanguage,
   customDisplayRole?: string,
-  userInstructions?: string
+  userInstructions?: string,
+  draft?: { summary: string | string[] }
 ): string {
   const resolvedLang: SupportedLanguage = lang || (profile.preferredLanguage as SupportedLanguage) || detectLanguageDeterministically(profile.sourceResume?.text, profile.country) || "en";
   const pack = LANGUAGE_PACKS[resolvedLang] || LANGUAGE_PACKS.en;
+  const certOptions = certificationInstructions(userInstructions);
+  const omissions = resumeOmissions(userInstructions);
+  const omits = (section: string, text: string) => omissions.some(edit =>
+    (edit.section === section || edit.section === "resume") && matchesResumeOmission(text, edit.term));
+  const certificateList = certOptions.omit ? [] : [...(profile.certifications || [])];
+  for (const item of certOptions.additions) {
+    const acronym = item.name.match(/\((CSA|CSSA)\)/i)?.[1];
+    const equivalentIndex = acronym ? certificateList.findIndex(existing => containsResumeTerm(existing.name, acronym)) : -1;
+    if (equivalentIndex >= 0) {
+      certificateList[equivalentIndex] = { ...certificateList[equivalentIndex], name: item.name };
+      continue;
+    }
+    const matches = certificateList.some(existing => existing.name.toLowerCase() === item.name.toLowerCase() ||
+      (/^[A-Z\d-]{2,12}$/.test(item.name) && containsResumeTerm(existing.name, item.name)));
+    if (!matches) certificateList.push(item);
+  }
+  const credentialNames = (profile.certifications || []).flatMap(item => [item.name, ...[...item.name.matchAll(/\(([A-Z][A-Z\d-]+)\)/g)].map(match => match[1])]);
+  credentialNames.push("CKA", "CKAD", "CKS");
+  const describesCredential = (value: string) => /\bcertif(?:ied|ication|icate)s?\b/i.test(value) || credentialNames.some(name => containsResumeTerm(value, name));
+  const omitSkill = (text: string) => (certOptions.omit && describesCredential(text)) || omits("skills", text);
 
-  let backbone = profile.latexBackbone?.includes(TOKENS.experience)
+  let backbone = !draft && profile.latexBackbone?.includes(TOKENS.experience)
     ? upgradeLegacyAtsBackbone(profile.latexBackbone)
     : createLocalizedBackbone(resolvedLang);
 
   if (backbone.includes("\\small{" + TOKENS.summary + "}")) {
     backbone = backbone.split("\\small{" + TOKENS.summary + "}").join(TOKENS.summary);
+  }
+  if (backbone.includes(TOKENS.skills)) {
+    backbone = backbone.replace(/\\section\{(?:Certifications|Zertifizierungen|Certificaciones|Certificazioni|Certificeringen)\}\s*%%CERTIFICATIONS%%/gi, TOKENS.certifications)
+      .replaceAll(TOKENS.certifications, "").replace(TOKENS.skills, `${TOKENS.skills}\n${TOKENS.certifications}`);
   }
 
   // Localize standard section headers in backbone when target language is not English
@@ -962,14 +1052,42 @@ export function renderTailoredResume(
       .replace(/\\section\{Certifications\}/g, `\\section{${pack.certificationsTitle}}`);
   }
 
-  const resolvedSummary = summary || buildGroundedSummary(profile, job, analysis, resolvedLang, userInstructions);
+  const resolvedSummary = draft ? "" : summary || buildGroundedSummary(profile, job, analysis, resolvedLang, userInstructions);
   const instructedSummary = applyUserInstructionsToSummary(resolvedSummary, userInstructions);
-  const summaryContent = formatSummary(instructedSummary);
-  const experienceContent = experience(profile, analysis, resolvedLang);
+  const style = summaryFormat(userInstructions);
+  const omitSummary = (text: string) => (certOptions.omit && describesCredential(text)) || omits("summary", text);
+  const visibleSummary = omitSummary(instructedSummary)
+    ? summarySentences(instructedSummary, resolvedLang).filter(sentence => !omitSummary(sentence)).map(sentence => `• ${sentence}`).join("\n")
+    : instructedSummary;
+  const formattedSummary = formatSummary(visibleSummary, style, resolvedLang);
+  const summaryContent = draft
+    ? Array.isArray(draft.summary)
+      ? draft.summary.length
+        ? `\\resumeItemListStart\n${draft.summary.map(item => `\\resumeItem{${escapeLatex(item)}}`).join("\n")}\n\\resumeItemListEnd`
+        : ""
+      : draft.summary ? `{\\small{${escapeLatex(draft.summary)}}}` : ""
+    : formattedSummary && style !== "bullets" ? `{${formattedSummary}}` : formattedSummary;
+  if (!summaryContent) backbone = removeEmptyBackboneSection(backbone, TOKENS.summary);
+  const visibleProfile = omissions.some(edit => edit.section === "experience" || edit.section === "resume") ? {
+    ...profile,
+    experience: (profile.experience || []).map(entry => ({ ...entry, bullets: (entry.bullets || []).filter(bullet => !omits("experience", bullet)) })),
+    projects: (profile.projects || []).filter(project => !omits("projects", `${project.name} ${project.tools}`))
+      .map(project => ({ ...project, bullets: (project.bullets || []).filter(bullet => !omits("projects", bullet)) })),
+  } : profile;
+  const experienceContent = experience(visibleProfile, analysis, resolvedLang, Boolean(draft));
   if (!experienceContent.trim()) {
-    backbone = removeEmptyBackboneSection(backbone, pack.experienceTitle, TOKENS.experience);
+    backbone = removeEmptyBackboneSection(backbone, TOKENS.experience);
   }
+  const educationContent = education(profile, Boolean(draft));
+  if (!educationContent) backbone = removeEmptyBackboneSection(backbone, TOKENS.education);
   const displayRole = customDisplayRole || getDisplayRole(profile, job, analysis);
+  const skillsContent = draft
+    ? renderSkillRows(Object.entries(profile.skills).flatMap(([label, values]) =>
+        values?.length ? [[escapeLatex(label), values] as [string, string[]]] : []))
+    : skills(profile, analysis, resolvedLang, omitSkill);
+  if (draft && !skillsContent) {
+    backbone = backbone.replace(`\\section{${pack.skillsTitle}}\n${TOKENS.skills}\n`, "");
+  }
 
   // If backbone already has a hardcoded role in \textbf{\large ...}, update it
   if (customDisplayRole && backbone.includes("\\textbf{\\large")) {
@@ -981,10 +1099,10 @@ export function renderTailoredResume(
     [TOKENS.headline]: escapeLatex(displayRole),
     [TOKENS.summary]: summaryContent,
     [TOKENS.experience]: experienceContent,
-    [TOKENS.projects]: projects(profile),
-    [TOKENS.skills]: skills(profile, analysis, resolvedLang),
-    [TOKENS.education]: education(profile),
-    [TOKENS.certifications]: certifications(profile, resolvedLang),
+    [TOKENS.projects]: projects(visibleProfile),
+    [TOKENS.skills]: skillsContent,
+    [TOKENS.education]: educationContent,
+    [TOKENS.certifications]: certifications({ ...profile, certifications: certificateList.filter(item => !omits("certifications", item.name)) }, resolvedLang),
   };
   return Object.entries(replacements).reduce((result, [token, value]) => result.split(token).join(value), backbone);
 }
@@ -999,15 +1117,7 @@ export function renderGroundedCoverLetter(
   const resolvedLang: SupportedLanguage = lang || (profile.preferredLanguage as SupportedLanguage) || detectLanguageDeterministically(profile.sourceResume?.text, profile.country) || "en";
   const pack = LANGUAGE_PACKS[resolvedLang] || LANGUAGE_PACKS.en;
 
-  let roleClean = cleanJobTitle(job.role) || profile.headline || "Specialist";
-  const hasSubstantialExperience = (profile.experience || []).length >= 2 || (profile.experience || []).some(e => {
-    const start = parseInt((e.startDate || "").match(/\b(19\d\d|20\d\d)\b/)?.[1] || "0", 10);
-    const now = new Date().getFullYear();
-    return start > 0 && (now - start >= 2);
-  });
-  if (hasSubstantialExperience) {
-    roleClean = roleClean.replace(/\b(?:trainee|junior|graduate|entry[- ]level|associate|apprentice)\s+/gi, "").trim();
-  }
+  const roleClean = cleanJobTitle(job.role) || profile.headline || "Specialist";
   const companyClean = cleanJobTitle(job.company || "Hiring Team").replace(/\s*\(Verified.*?\)/gi, "").trim();
   const headlineClean = profile.headline || "Dedicated Specialist";
 
@@ -1048,7 +1158,7 @@ export function renderGroundedCoverLetter(
     ? pack.forwardClosing(escapeLatex(roleClean), escapeLatex(companyClean), escapeLatex(headlineClean))
     : pack.closingSentence;
 
-  if (profile.visaSponsorshipRequired) {
+  if (profile.visaSponsorshipRequired && !omitSponsorshipDisclosureFromCoverLetter(userInstructions)) {
     if (resolvedLang === "de") {
       p4_closing = `Ich habe meinen Wohnsitz in ${escapeLatex(profile.location || "Großbritannien")} und benötige ein Visum-Sponsoring (Skilled Worker Visa). ${p4_closing}`;
     } else if (resolvedLang === "es") {

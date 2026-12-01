@@ -1,5 +1,9 @@
+import { createHash } from "node:crypto";
 import type { CandidateProfile, WorkExperience } from "./profiles_manager";
 import { detectLanguageDeterministically } from "./resume_engine";
+import { containsSponsorshipDisclosure, omitSponsorshipDisclosureFromCoverLetter } from "./resume_instructions";
+import { classifySkill, detectProfessionDomain } from "./taxonomy";
+import { atsKeywordMatches, type AtsKeyword } from "./ats_keywords";
 
 export type GateVerdict = "PASS" | "FAIL" | "FLAG" | "UNVERIFIED";
 export type RequirementStatus = "matched" | "partial" | "gap";
@@ -10,6 +14,7 @@ export interface JobInput {
   location?: string;
   fullJd: string;
   keySkills?: string[];
+  atsKeywords?: AtsKeyword[];
 }
 
 export interface RequirementEvidence {
@@ -18,6 +23,7 @@ export interface RequirementEvidence {
   importance: "required" | "preferred";
   status: RequirementStatus;
   evidence: string[];
+  aliases?: string[];
 }
 
 export interface ApplicationAnalysis {
@@ -38,6 +44,7 @@ export interface ApplicationAnalysis {
   matchedKeywords: string[];
   gapKeywords: string[];
   provenance: string;
+  keywordSource?: "ai";
 }
 
 const TECH_TERMS: Record<string, string[]> = {
@@ -154,7 +161,22 @@ const BEHAVIOR_TERMS: Record<string, string[]> = {
   Ownership: ["ownership", "operational ownership", "end-to-end ownership", "owned", "owning", "accountability", "responsibility", "responsible", "autonomy", "self-directed"],
 };
 
+// These names identify the same requirement. Related technologies still get
+// their own entry, for example Kubernetes and a specific managed service.
+const equivalentRequirements = new Map<string, readonly string[]>();
+const requirementKey = (term: string) => normalize(term).trim().replace(/-/g, " ").replace(/\s+/g, " ");
+for (const names of [
+  ["GCP", "Google Cloud", "Google Cloud Platform"],
+  ["GKE", "Kubernetes (GKE)", "Google Kubernetes Engine"],
+  ["Infrastructure as Code", "Infrastructure-as-Code", "IaC"],
+  ["CI/CD", "CI-CD", "CI CD"],
+]) {
+  for (const name of names) equivalentRequirements.set(requirementKey(name), names);
+}
+
 export function resolveTermAliases(term: string): string[] {
+  const equivalents = equivalentRequirements.get(requirementKey(term));
+  if (equivalents) return unique([...equivalents, ...(TECH_TERMS[equivalents[0]] || [])]);
   const direct = TECH_TERMS[term];
   if (direct && direct.length > 0) return direct;
 
@@ -212,7 +234,7 @@ export function resolveBehaviorAliases(term: string): string[] {
   return unique(variants.filter(Boolean));
 }
 
-const STOP_WORDS = new Set(["and", "the", "for", "with", "from", "into", "your", "you", "our", "this", "that", "role", "engineer", "senior", "lead", "platform"]);
+const STOP_WORDS = new Set(["and", "the", "for", "with", "from", "into", "your", "you", "our", "this", "that", "role", "engineer", "senior", "lead"]);
 
 export function checkDomainCompatibility(profile: CandidateProfile, job: JobInput): { compatible: boolean; reason?: string } {
   const profileRolesText = `${profile.headline || ""} ${(profile.targetRoles || []).join(" ")}`.toLowerCase();
@@ -315,9 +337,12 @@ function getResolvedBehaviorAliases(term: string): { raw: string[]; norm: string
 }
 
 interface NormalizedProfileData {
+  profile: CandidateProfile;
+  signature: string;
   evidence: string[];
   normEvidence: Array<{ raw: string; norm: string }>;
   candidateSkills: Array<{ raw: string; norm: string }>;
+  workLines: string[];
   experienceTitles: string[];
   targetTokens: string[];
   headlineTokens: string[];
@@ -335,16 +360,19 @@ export function clearProfileEvidenceCache(profileId?: string): void {
 function getNormalizedProfileData(profile: CandidateProfile): NormalizedProfileData {
   const key = profile.id || profile.name || "default";
   let cached = profileDataCache.get(key);
-  if (!cached) {
+  if (cached?.profile !== profile) {
     const rawEv = profileEvidence(profile);
     const rawSkills = Object.values(profile.skills || {})
       .flat()
       .filter(Boolean)
       .filter(s => typeof s === "string" && s.length > 2) as string[];
     cached = {
+      profile,
+      signature: createHash("sha256").update(JSON.stringify([rawEv, profile.experience, profile.projects, profile.education, profile.visaSponsorshipRequired, profile.spokenLanguages, profile.location, profile.targetLocations])).digest("hex"),
       evidence: rawEv,
       normEvidence: rawEv.map(e => ({ raw: e, norm: normalize(e) })),
       candidateSkills: rawSkills.map(s => ({ raw: s, norm: normalize(s) })),
+      workLines: [...(profile.experience || []), ...(profile.projects || [])].flatMap(item => item.bullets || []).map(normalize),
       experienceTitles: (profile.experience || []).flatMap(item => titleTokens(item.role)),
       targetTokens: (profile.targetRoles || []).flatMap(titleTokens),
       headlineTokens: titleTokens(profile.headline || "")
@@ -354,11 +382,11 @@ function getNormalizedProfileData(profile: CandidateProfile): NormalizedProfileD
   return cached;
 }
 
-function profileEvidence(profile: CandidateProfile): string[] {
+function profileEvidence(profile: CandidateProfile, includeTargetRoles = true): string[] {
   const evidence: string[] = [];
   if (profile.summary) evidence.push(profile.summary);
   if (profile.headline) evidence.push(profile.headline);
-  if (profile.targetRoles) evidence.push(...profile.targetRoles);
+  if (includeTargetRoles && profile.targetRoles) evidence.push(...profile.targetRoles);
   for (const group of Object.values(profile.skills || {})) {
     if (Array.isArray(group)) evidence.push(...group.filter(Boolean));
   }
@@ -376,6 +404,24 @@ function profileEvidence(profile: CandidateProfile): string[] {
   return evidence.filter(Boolean);
 }
 
+export function profileAtsEvidence(profile: CandidateProfile): string[] {
+  return [
+    ...profileEvidence(profile, false),
+    ...(profile.education || []).flatMap(item => [item.degree, item.details || ""]),
+  ].filter(Boolean);
+}
+
+function scoreAtsKeywords(keywords: AtsKeyword[], evidence: string[]): RequirementEvidence[] {
+  return keywords.map(keyword => {
+    const found = evidence.filter(line => atsKeywordMatches(line, keyword)).slice(0, 3);
+    return {
+      requirement: keyword.term, aliases: keyword.aliases, category: keyword.category, importance: keyword.importance,
+      status: found.length ? "matched" : keyword.category === "technical" ? "gap" : "partial",
+      evidence: found,
+    };
+  });
+}
+
 function includesAlias(text: string, aliases: string[]): boolean {
   const haystack = normalize(text);
   return aliases.some(alias => haystack.includes(normalize(alias)));
@@ -386,10 +432,11 @@ function evidenceFor(aliases: string[], evidence: string[]): string[] {
 }
 
 function importanceFor(term: string, jd: string): "required" | "preferred" {
-  const normTerm = normalize(term);
+  const aliases = (equivalentRequirements.get(requirementKey(term)) || [term]).map(normalize);
   const lines = jd.split(/\r?\n/);
   for (const line of lines) {
-    if (normalize(line).includes(normTerm)) {
+    const normalized = normalize(line);
+    if (aliases.some(alias => normalized.includes(alias))) {
       return /nice to have|preferred|desirable|bonus|advantage/i.test(line) ? "preferred" : "required";
     }
   }
@@ -461,14 +508,18 @@ export function clearAnalysisCache(): void {
 }
 
 export function analyzeApplication(profile: CandidateProfile, job: JobInput): ApplicationAnalysis {
-  const cacheKey = `${profile.id || profile.name}::${job.role}::${job.company}::${job.location || ""}::${(job.fullJd || "").length}::${(job.keySkills || []).join(",")}`;
+  const pData = getNormalizedProfileData(profile);
+  const cacheKey = `${pData.signature}::${createHash("sha256").update(JSON.stringify(job)).digest("hex")}`;
   const cached = analysisCache.get(cacheKey);
   if (cached) return cached;
 
   const jd = job.fullJd || "";
+  const reviewedKeywords = job.atsKeywords?.length ? job.atsKeywords : undefined;
   const normJd = normalize(jd);
-  const pData = getNormalizedProfileData(profile);
   const evidence = pData.evidence;
+  const domainContext = profile.domain || detectProfessionDomain(profile.headline, jd, profile.skills);
+  const isProfessionalSkill = (term: string) => classifySkill(term, domainContext, Object.keys(profile.skills || {})).category === "professional";
+  const uniqueNormalized = (items: string[]) => [...new Map(items.filter(Boolean).map(term => [normalize(term), term])).values()];
 
   // Fast check: Candidate skills present in normalized JD
   const candidateSkillsInJd = pData.candidateSkills
@@ -480,19 +531,23 @@ export function analyzeApplication(profile: CandidateProfile, job: JobInput): Ap
     .filter(item => item.normAliases.some(aliasNorm => normJd.includes(aliasNorm)))
     .map(item => item.term);
 
-  const requestedTechnical = unique([
+  const allTechnicalCandidates = uniqueNormalized([
     ...matchedTechTerms,
     ...candidateSkillsInJd,
     ...(job.keySkills || []),
-  ]).filter(Boolean);
+  ].map(term => equivalentRequirements.get(requirementKey(term))?.[0] || term));
+  const requestedTechnical = allTechnicalCandidates.filter(term => !isProfessionalSkill(term));
 
   // Fast check: Recognized behavioral terms present in normalized JD
-  const requestedBehavioral = NORM_BEHAVIOR_TERMS
+  const requestedBehavioral = uniqueNormalized([
+    ...NORM_BEHAVIOR_TERMS
     .filter(item => item.normAliases.some(aliasNorm => normJd.includes(aliasNorm)))
-    .map(item => item.term);
+    .map(item => item.term),
+    ...allTechnicalCandidates.filter(isProfessionalSkill),
+  ]);
 
   // Requirements evidence mapping
-  const requirements: RequirementEvidence[] = requestedTechnical.map(term => {
+  const requirements = reviewedKeywords ? scoreAtsKeywords(reviewedKeywords, profileAtsEvidence(profile)) : requestedTechnical.map((term): RequirementEvidence => {
     const termData = getResolvedTermAliases(term);
     const matchingLines: string[] = [];
     for (let i = 0; i < pData.normEvidence.length; i++) {
@@ -511,7 +566,7 @@ export function analyzeApplication(profile: CandidateProfile, job: JobInput): Ap
     };
   });
 
-  for (const term of requestedBehavioral) {
+  for (const term of reviewedKeywords ? [] : requestedBehavioral) {
     const behData = getResolvedBehaviorAliases(term);
     const matchingLines: string[] = [];
     for (let i = 0; i < pData.normEvidence.length; i++) {
@@ -539,23 +594,17 @@ export function analyzeApplication(profile: CandidateProfile, job: JobInput): Ap
   const jobTitle = titleTokens(job.role);
   const titleMatch = overlapScore(jobTitle, pData.experienceTitles);
 
-  let relevantBullets = 0;
-  for (let i = 0; i < pData.normEvidence.length; i++) {
-    const lineNorm = pData.normEvidence[i].norm;
-    const hasMatch = requestedTechnical.some(term => {
-      const termData = getResolvedTermAliases(term);
-      return termData.norm.some(aliasNorm => lineNorm.includes(aliasNorm));
-    });
-    if (hasMatch) relevantBullets++;
-  }
+  const workTerms = requestedTechnical.flatMap(term => getResolvedTermAliases(term).norm);
+  const relevantBullets = reviewedKeywords
+    ? [...(profile.experience || []), ...(profile.projects || [])].flatMap(item => item.bullets || [])
+      .filter(line => reviewedKeywords.some(keyword => keyword.category === "technical" && atsKeywordMatches(line, keyword))).length
+    : pData.workLines.filter(line => workTerms.some(term => line.includes(term))).length;
 
   const experienceScore = Math.min(100, Math.round(titleMatch * 0.55 + Math.min(100, relevantBullets * 12) * 0.45));
 
-  const behaviorMatches = requestedBehavioral.filter(term => {
-    const behData = getResolvedBehaviorAliases(term);
-    return pData.normEvidence.some(e => behData.norm.some(aliasNorm => e.norm.includes(aliasNorm)));
-  }).length;
-  const behavioralScore = requestedBehavioral.length ? Math.round((behaviorMatches / requestedBehavioral.length) * 100) : 65;
+  const behavioral = requirements.filter(item => item.category === "behavioral");
+  const behaviorMatches = behavioral.filter(item => item.status === "matched").length;
+  const behavioralScore = behavioral.length ? Math.round((behaviorMatches / behavioral.length) * 100) : 65;
   const rawCareerScore = Math.max(overlapScore(jobTitle, pData.targetTokens), overlapScore(jobTitle, pData.headlineTokens));
   const domainCheck = checkDomainCompatibility(profile, job);
   const careerScore = domainCheck.compatible ? rawCareerScore : 0;
@@ -571,9 +620,9 @@ export function analyzeApplication(profile: CandidateProfile, job: JobInput): Ap
     overallScore,
     verdict: scoreVerdict(overallScore),
     dimensions: {
-      technical: { score: technicalScore, note: `${matchedKeywords.length} of ${requestedTechnical.length} identified technical requirements have profile evidence.` },
+      technical: { score: technicalScore, note: `${requiredTechnical.concat(preferredTechnical).filter(item => item.status === "matched").length} of ${requiredTechnical.length + preferredTechnical.length} role requirements have profile evidence.` },
       experience: { score: experienceScore, note: `${relevantBullets} experience or project lines support the role's technical requirements.` },
-      behavioral: { score: behavioralScore, note: requestedBehavioral.length ? `${behaviorMatches} of ${requestedBehavioral.length} behavioral requirements have evidence.` : "The posting contains no specific behavioral evidence to score." },
+      behavioral: { score: behavioralScore, note: behavioral.length ? `${behaviorMatches} of ${behavioral.length} behavioral requirements have evidence.` : "The posting contains no specific behavioral evidence to score." },
       career: { score: careerScore, note: domainCheck.compatible ? (careerScore ? "The role overlaps with the profile headline or target roles." : "The role has little title overlap with the stated targets.") : (domainCheck.reason || "Incompatible domain.") },
     },
     gates: {
@@ -584,7 +633,10 @@ export function analyzeApplication(profile: CandidateProfile, job: JobInput): Ap
     requirements,
     matchedKeywords,
     gapKeywords,
-    provenance: "Deterministic evidence match using the active candidate profile and complete job description. Location is a gate and is not included in the weighted score.",
+    ...(reviewedKeywords ? { keywordSource: "ai" as const } : {}),
+    provenance: reviewedKeywords
+      ? "AI grouped the posting requirements. Matches are checked against the candidate profile."
+      : "Deterministic evidence match using the active candidate profile and complete job description. Location is a gate and is not included in the weighted score.",
   };
 
   if (analysisCache.size >= MAX_ANALYSIS_CACHE) analysisCache.clear();
@@ -594,8 +646,10 @@ export function analyzeApplication(profile: CandidateProfile, job: JobInput): Ap
 
 function bulletRelevance(bullet: string, analysis: ApplicationAnalysis): number {
   return analysis.requirements.reduce((score, item) => {
-    const aliases = [...resolveTermAliases(item.requirement), ...resolveBehaviorAliases(item.requirement)];
-    return score + (includesAlias(bullet, aliases) ? (item.importance === "required" ? 2 : 1) : 0);
+    const matches = item.aliases
+      ? atsKeywordMatches(bullet, { term: item.requirement, aliases: item.aliases })
+      : includesAlias(bullet, [...resolveTermAliases(item.requirement), ...resolveBehaviorAliases(item.requirement)]);
+    return score + (matches ? (item.importance === "required" ? 2 : 1) : 0);
   }, 0);
 }
 
@@ -643,7 +697,7 @@ export function applyUserInstructionsToSummary(rawSummary: string, userInstructi
     }
   }
 
-  return s.replace(/\s+,/g, ",").replace(/\s{2,}/g, " ").trim();
+  return s.replace(/[^\S\r\n]+,/g, ",").replace(/[^\S\r\n]{2,}/g, " ").trim();
 }
 
 export function applyUserInstructionsToCoverLetter(
@@ -740,6 +794,14 @@ export function applyUserInstructionsToCoverLetter(
     );
   }
 
+  if (omitSponsorshipDisclosureFromCoverLetter(inst)) {
+    updated = updated
+      .map(paragraph => paragraph.split(/(?<=[.!?])\s+/)
+        .filter(sentence => !containsSponsorshipDisclosure(sentence))
+        .join(" "))
+      .filter(paragraph => paragraph.trim());
+  }
+
   // Clean double spaces or punctuation glitches
   return updated.map(p => p.replace(/\s+,/g, ",").replace(/\s{2,}/g, " ").replace(/\.\s*\./g, ".").trim());
 }
@@ -814,7 +876,7 @@ export function extractResumeEvidence(cvTextOrLatex: string): string[] {
   const evidence: string[] = [];
   if (!cvTextOrLatex) return evidence;
 
-  const cleanLatex = cvTextOrLatex.replace(/%.*$/gm, "");
+  const cleanLatex = cvTextOrLatex.split(/\\begin\{document\}/i).at(-1)!.replace(/(?<!\\)%.*$/gm, "");
 
   // 1. Extract bullet items from \resumeItem{...}
   const itemMatches = cleanLatex.match(/\\resumeItem\{([\s\S]*?)\}/g);
@@ -879,15 +941,14 @@ export function analyzeTailoredResume(
   baselineProfile: CandidateProfile,
   baselineAnalysis?: ApplicationAnalysis
 ): ApplicationAnalysis {
-  const cacheKey = `${baselineProfile.id || baselineProfile.name}::${cvTextOrLatex.length}::${job.role}::${job.company}::${(job.fullJd || "").length}`;
+  const baseAnalysis = baselineAnalysis || analyzeApplication(baselineProfile, job);
+  const cacheKey = createHash("sha256").update(JSON.stringify([cvTextOrLatex, job, getNormalizedProfileData(baselineProfile).signature, baseAnalysis.requirements, baseAnalysis.gates])).digest("hex");
   const cached = tailoredAnalysisCache.get(cacheKey);
   if (cached) return cached;
 
   const jd = job.fullJd || "";
-  const baseAnalysis = baselineAnalysis || analyzeApplication(baselineProfile, job);
   const evidence = extractResumeEvidence(cvTextOrLatex);
-
-  if (!evidence.length) return baseAnalysis;
+  const reviewedKeywords = job.atsKeywords?.length ? job.atsKeywords : undefined;
 
   const requestedTechnical = baseAnalysis.requirements
     .filter(r => r.category === "technical")
@@ -896,7 +957,7 @@ export function analyzeTailoredResume(
     .filter(r => r.category === "behavioral")
     .map(r => r.requirement);
 
-  const requirements: RequirementEvidence[] = requestedTechnical.map(term => {
+  const requirements = reviewedKeywords ? scoreAtsKeywords(reviewedKeywords, evidence) : requestedTechnical.map((term): RequirementEvidence => {
     const aliases = resolveTermAliases(term);
     const found = evidenceFor(aliases, evidence);
     return {
@@ -908,7 +969,7 @@ export function analyzeTailoredResume(
     };
   });
 
-  for (const term of requestedBehavioral) {
+  for (const term of reviewedKeywords ? [] : requestedBehavioral) {
     const found = evidenceFor(resolveBehaviorAliases(term), evidence);
     requirements.push({
       requirement: term,
@@ -923,26 +984,32 @@ export function analyzeTailoredResume(
   const preferredTechnical = requirements.filter(item => item.category === "technical" && item.importance === "preferred");
   const techDenominator = requiredTechnical.length * 2 + preferredTechnical.length;
   const techPoints = requiredTechnical.filter(item => item.status === "matched").length * 2 + preferredTechnical.filter(item => item.status === "matched").length;
-  const technicalScore = techDenominator ? Math.round((techPoints / techDenominator) * 100) : baseAnalysis.dimensions.technical.score;
+  const technicalScore = techDenominator ? Math.round((techPoints / techDenominator) * 100) : evidence.length ? 50 : 0;
 
   const jobTitle = titleTokens(job.role);
-  const resumeTitles = evidence.filter(line => /engineer|developer|architect|specialist|manager|lead|consultant/i.test(line)).flatMap(titleTokens);
-  const titleMatch = Math.max(overlapScore(jobTitle, resumeTitles), baseAnalysis.dimensions.experience.score);
-  const relevantBullets = evidence.filter(line => requestedTechnical.some(term => includesAlias(line, resolveTermAliases(term)))).length;
+  const body = cvTextOrLatex.split(/\\begin\{document\}/i).at(-1)!.replace(/(?<!\\)%.*$/gm, "");
+  const workSection = body.match(/\\section\s*\{(?:(?:Work|Professional|Relevant) )?Experience\}|\\section\s*\{(?:Berufserfahrung|Experiencia Laboral|Expérience Professionnelle|Esperienza Lavorativa|Werkervaring|Work History|Employment(?: History)?)\}/i);
+  const work = workSection ? body.slice(workSection.index! + workSection[0].length).split(/\\section\s*\{|\\end\{document\}/)[0] : "";
+  const resumeTitles = [...work.matchAll(/\\resumeSubheading\{[^}]*\}\{[^}]*\}\{([^}]*)\}/g)].flatMap(match => titleTokens(stripLatex(match[1])));
+  const titleMatch = overlapScore(jobTitle, resumeTitles);
+  const workBullets = [...work.matchAll(/\\resumeItem\{([^}]*)\}/g)].map(match => stripLatex(match[1]));
+  const relevantBullets = workBullets.filter(line => reviewedKeywords
+    ? reviewedKeywords.some(keyword => keyword.category === "technical" && atsKeywordMatches(line, keyword))
+    : requestedTechnical.some(term => includesAlias(line, resolveTermAliases(term)))).length;
   const experienceScore = Math.min(100, Math.round(titleMatch * 0.55 + Math.min(100, relevantBullets * 12) * 0.45));
 
-  const behaviorMatches = requestedBehavioral.filter(term => evidenceFor(resolveBehaviorAliases(term), evidence).length).length;
-  const behavioralScore = requestedBehavioral.length ? Math.round((behaviorMatches / requestedBehavioral.length) * 100) : 75;
+  const behaviorMatches = requirements.filter(item => item.category === "behavioral" && item.status === "matched").length;
+  const behavioralScore = requestedBehavioral.length ? Math.round((behaviorMatches / requestedBehavioral.length) * 100) : evidence.length ? 65 : 0;
 
   const domainCheck = checkDomainCompatibility(baselineProfile, job);
-  const careerScore = domainCheck.compatible ? Math.max(titleMatch, 85) : 0;
+  const header = body.split(/\\section\s*\{/i, 1)[0];
+  const headline = header.match(/\\textbf\{\\large\s+([^}]*)\}/i)?.[1] || header.match(/\\large\s+([^\\\r\n]+)\s*\\\\/i)?.[1] || "";
+  const careerScore = domainCheck.compatible ? Math.max(titleMatch, overlapScore(jobTitle, titleTokens(stripLatex(headline)))) : 0;
 
   let overallScore = Math.round(technicalScore * 0.30 + experienceScore * 0.25 + behavioralScore * 0.15 + careerScore * 0.30);
   if (!domainCheck.compatible) {
     overallScore = Math.min(22, Math.round(overallScore * 0.25));
   }
-
-  overallScore = Math.max(overallScore, baseAnalysis.overallScore);
 
   const matchedKeywords = requirements.filter(item => item.status === "matched").map(item => item.requirement);
   const gapKeywords = requirements.filter(item => item.status !== "matched").map(item => item.requirement);
@@ -951,7 +1018,7 @@ export function analyzeTailoredResume(
     overallScore,
     verdict: scoreVerdict(overallScore),
     dimensions: {
-      technical: { score: technicalScore, note: `${matchedKeywords.length} of ${requestedTechnical.length} technical keywords validated in the tailored CV document.` },
+      technical: { score: technicalScore, note: `${requiredTechnical.concat(preferredTechnical).filter(item => item.status === "matched").length} of ${requiredTechnical.length + preferredTechnical.length} role requirements found in the tailored CV.` },
       experience: { score: experienceScore, note: `${relevantBullets} tailored experience lines demonstrate direct relevance to role requirements.` },
       behavioral: { score: behavioralScore, note: requestedBehavioral.length ? `${behaviorMatches} of ${requestedBehavioral.length} behavioral competencies integrated.` : "Behavioral alignment satisfied." },
       career: { score: careerScore, note: domainCheck.compatible ? "Resume headline and recent roles directly align with target role." : (domainCheck.reason || "Incompatible domain.") },
@@ -960,7 +1027,10 @@ export function analyzeTailoredResume(
     requirements,
     matchedKeywords,
     gapKeywords,
-    provenance: "Tailored ATS document analysis: Scans the generated, humanized CV document against the complete job description, measuring keyword density, role alignment, and technical qualification coverage.",
+    ...(reviewedKeywords ? { keywordSource: "ai" as const } : {}),
+    provenance: reviewedKeywords
+      ? "AI grouped the posting requirements. The profile and tailored CV are checked against the same list."
+      : "Tailored ATS document analysis: Scans the generated, humanized CV document against the complete job description, measuring keyword density, role alignment, and technical qualification coverage.",
   };
 
   if (tailoredAnalysisCache.size >= MAX_ANALYSIS_CACHE) tailoredAnalysisCache.clear();

@@ -1,8 +1,29 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { AIService } from "../ai_service";
 
 describe("AI Service available models and recommendations", () => {
   const aiService = new AIService();
+  const realFetch = globalThis.fetch;
+  beforeEach(() => {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      switch (url.hostname) {
+        case "generativelanguage.googleapis.com":
+          return Response.json({ models: [{ name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] }] });
+        case "integrate.api.nvidia.com":
+          return Response.json({ data: [{ id: "nvidia/nemotron-3.5-lightning-30b-a3b" }] });
+        case "openrouter.ai":
+          if (url.pathname.endsWith("/models")) return Response.json({ data: [{ id: "google/gemini-2.5-flash" }] });
+          break;
+        case "api.anthropic.com":
+          break;
+        default:
+          throw new Error("Unexpected provider request in the model fixture");
+      }
+      return Response.json({ error: { type: "authentication_error", message: "Invalid API key" } }, { status: 401 });
+    }) as typeof fetch;
+  });
+  afterEach(() => { globalThis.fetch = realFetch; });
 
   test("builtin provider returns local deterministic engine as recommended", async () => {
     const result = await aiService.getAvailableModelsForProvider("builtin");

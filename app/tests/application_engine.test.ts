@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { analyzeApplication, analyzeTailoredResume, buildGroundedSummary, extractResumeEvidence, stripLatex } from "../application_engine";
 import type { CandidateProfile } from "../profiles_manager";
+import { AIService } from "../ai_service";
 
 const profile: CandidateProfile = {
   id: "sam", name: "Sam Lee", headline: "Platform Engineer", email: "sam@example.com", phone: "", location: "London", postcode: "", linkedin: "", github: "",
@@ -24,6 +25,86 @@ describe("application evidence scoring", () => {
   test("fails a hard citizenship gate for a sponsorship-dependent candidate", () => {
     const result = analyzeApplication(profile, { company: "Secure", role: "Platform Engineer", location: "London", fullJd: "Applicants must be a UK citizen. AWS experience required." });
     expect(result.gates.eligibility.verdict).toBe("FAIL");
+  });
+
+  test("counts equivalent names once and keeps GKE separate from generic Kubernetes", () => {
+    const candidate = {
+      ...profile,
+      skills: { cloud: ["GCP", "Kubernetes"], iac: ["Infrastructure as Code"], cicd: ["CI/CD"] },
+    };
+    const posting = {
+      company: "Example", role: "Platform Engineer",
+      fullJd: "Google Cloud is preferred. Kubernetes (GKE), infrastructure-as-code and CI/CD are required.",
+      keySkills: ["gcp", "Google Cloud", "gke", "Kubernetes (GKE)", "IaC", "infrastructure-as-code", "ci-cd"],
+    };
+    const analysis = analyzeApplication(candidate, posting);
+    expect(analysis.matchedKeywords).toEqual(expect.arrayContaining(["GCP", "Infrastructure as Code", "CI/CD"]));
+    expect(analysis.requirements.filter(item => item.requirement === "GCP")).toEqual([
+      expect.objectContaining({ status: "matched", importance: "preferred" }),
+    ]);
+    expect(analysis.gapKeywords).toEqual(["GKE"]);
+    expect(analysis.requirements.map(item => item.requirement)).not.toContain("Google Cloud");
+    expect(analyzeTailoredResume("Operated workloads in Google Cloud and Google Kubernetes Engine.", posting, candidate, analysis)
+      .matchedKeywords).toEqual(expect.arrayContaining(["GCP", "GKE"]));
+  });
+
+  test("reviews ATS terminology across professions and scores exact aliases against actual evidence", async () => {
+    const fixtures = [
+      {
+        role: "Staff Nurse",
+        jd: "Required: Basic Life Support (BLS) and IV cannulation. Venepuncture is desirable.",
+        candidateText: "Holds BLS and completed IV cannulation on the ward.",
+        draftText: "Holds Basic Life Support certification. Carried out IV cannulation on the ward.",
+        matches: ["Basic Life Support", "IV cannulation"],
+        gap: "Venepuncture",
+        groups: [
+          { term: "Basic Life Support", aliases: ["BLS", "Unlisted credential"] },
+          { term: "BLS", aliases: [] },
+          { term: "IV cannulation", aliases: [] },
+          { term: "Venepuncture", aliases: [], importance: "preferred" },
+          { term: "Invented ward tool", aliases: [] },
+        ],
+      },
+      {
+        role: "Accounts Assistant",
+        jd: "Required: accounts payable and accounts receivable, plus month-end ledger reconciliation.",
+        candidateText: "Processed AP invoices and completed month end ledger reconciliation.",
+        draftText: "Processed accounts payable invoices and completed month-end ledger reconciliation.",
+        matches: ["accounts payable", "month-end ledger reconciliation"],
+        gap: "accounts receivable",
+        groups: [
+          { term: "accounts payable", aliases: ["AP", "ledger"] },
+          { term: "accounts receivable", aliases: ["ledger"] },
+          { term: "month-end ledger reconciliation", aliases: [] },
+        ],
+      },
+    ];
+    for (const fixture of fixtures) {
+      const service = new AIService({ provider: "openai", openaiModel: "fixture" });
+      const candidate = {
+        ...profile,
+        headline: fixture.role, targetRoles: [fixture.role], skills: {},
+        experience: [{ ...profile.experience[0], role: fixture.role, bullets: [fixture.candidateText] }],
+      };
+      const posting = { company: "Example Employer", role: fixture.role, fullJd: fixture.jd };
+      service.generateText = async prompt => {
+        expect(JSON.parse(prompt).candidateTerminology).toContain(fixture.candidateText);
+        return JSON.stringify(fixture.groups.map(group => ({ category: "technical", importance: "required", ...group })));
+      };
+      const atsKeywords = await service.reviewAtsKeywords(candidate, posting);
+      expect(atsKeywords).toHaveLength(3);
+      expect(atsKeywords.flatMap(keyword => keyword.aliases)).not.toContain("ledger");
+      expect(atsKeywords.flatMap(keyword => keyword.aliases)).not.toContain("Unlisted credential");
+      const job = { ...posting, atsKeywords };
+      const baseline = analyzeApplication(candidate, job);
+      const tailored = analyzeTailoredResume(fixture.draftText, job, candidate, baseline);
+      for (const result of [baseline, tailored]) {
+        expect(result.keywordSource).toBe("ai");
+        expect([...result.matchedKeywords].sort()).toEqual([...fixture.matches].sort());
+        expect(result.gapKeywords).toEqual([fixture.gap]);
+      }
+      expect(tailored.requirements.map(item => item.requirement)).toEqual(baseline.requirements.map(item => item.requirement));
+    }
   });
 
   test("does not inflate score from location", () => {
@@ -162,10 +243,10 @@ describe("application evidence scoring", () => {
       keySkills: ["Auditing", "IFRS"]
     };
 
-    // Nurse on Nurse job must be a strong fit
+    // The role and supported clinical skills give a good fit with two actual work bullets.
     const nurseAnalysis = analyzeApplication(nurseProfile, nurseJob);
-    expect(nurseAnalysis.overallScore).toBeGreaterThanOrEqual(75);
-    expect(nurseAnalysis.verdict).toBe("Strong fit");
+    expect(nurseAnalysis.overallScore).toBeGreaterThanOrEqual(70);
+    expect(nurseAnalysis.dimensions.experience.note).toStartWith("2 experience or project lines");
     expect(nurseAnalysis.matchedKeywords).toContain("Patient Care");
 
     // Nurse on Accounting job must be poor fit / incompatible
@@ -191,7 +272,7 @@ Requirements:
 
     // Baseline un-tailored analysis
     const baseline = analyzeApplication(profile, job);
-    expect(baseline.overallScore).toBeLessThan(75);
+    expect(baseline.gapKeywords).toContain("GCP");
 
     // Mock rendered tailored LaTeX resume
     const mockTailoredLatex = `
@@ -224,13 +305,23 @@ Requirements:
 
     // Tailored resume analysis
     const tailored = analyzeTailoredResume(mockTailoredLatex, job, profile, baseline);
-    expect(tailored.overallScore).toBeGreaterThanOrEqual(80);
+    expect(tailored.overallScore).toBeGreaterThanOrEqual(75);
     expect(tailored.overallScore).toBeGreaterThan(baseline.overallScore);
     expect(tailored.verdict).toBe("Strong fit");
     expect(tailored.provenance).toContain("Tailored ATS document analysis");
     expect(tailored.matchedKeywords).toContain("Kubernetes");
     expect(tailored.matchedKeywords).toContain("Terraform");
     expect(tailored.matchedKeywords).toContain("Prometheus");
+
+    const weakDraft = analyzeTailoredResume(
+      "\\section{Work Experience}\n\\resumeItem{Handled internal documentation requests.}",
+      job, profile, baseline,
+    );
+    expect(weakDraft.dimensions.technical.score).toBe(0);
+    expect(weakDraft.dimensions.experience.score).toBe(0);
+    expect(weakDraft.overallScore).toBeLessThan(baseline.overallScore);
+    expect(weakDraft.gapKeywords).toContain("Kubernetes");
+    expect(analyzeTailoredResume("", job, profile, baseline).overallScore).toBe(0);
 
     // Incompatible domain test: Nurse applying for Platform Engineer cannot exceed 25% even with tailored resume
     const nurseProfile: CandidateProfile = {

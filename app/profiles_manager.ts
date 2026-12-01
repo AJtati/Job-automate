@@ -16,6 +16,7 @@ export interface WorkExperience {
 export interface EducationItem {
   degree: string;
   institution: string;
+  location?: string;
   startDate: string;
   endDate: string;
   details?: string;
@@ -83,6 +84,8 @@ export interface CandidateProfile {
   education: EducationItem[];
   certifications: CertificationItem[];
   spokenLanguages?: string[];
+  /** Instructions applied to every tailored CV generated for this candidate profile. */
+  globalResumeInstructions?: string;
   sourceResume?: {
     fileName: string;
     mediaType: string;
@@ -307,6 +310,7 @@ export class ProfilesManager {
       education: profile.education || [],
       certifications: profile.certifications || [],
       spokenLanguages: profile.spokenLanguages || [],
+      globalResumeInstructions: profile.globalResumeInstructions || "",
       latexBackbone: profile.latexBackbone || createLatexBackbone(),
       profileVersion: profile.profileVersion || 1,
       tracker: profile.tracker || {},
@@ -351,11 +355,27 @@ export class ProfilesManager {
     if (!profile.id) {
       profile.id = profile.name.toLowerCase().replace(/[^a-z0-9]/g, "-") + "-" + Date.now().toString().slice(-4);
     }
-    profile = this.normalizeProfile(profile);
     const idx = this.data.profiles.findIndex(p => p.id === profile.id);
     if (idx >= 0) {
-      this.data.profiles[idx] = { ...this.data.profiles[idx], ...profile };
+      const existing = this.data.profiles[idx];
+      profile = this.normalizeProfile({
+        ...existing,
+        ...profile,
+        headerPreferences: profile.headerPreferences
+          ? { ...existing.headerPreferences, ...profile.headerPreferences }
+          : existing.headerPreferences,
+      });
+      const resumeFields: Array<keyof CandidateProfile> = [
+        "name", "headline", "summary", "email", "phone", "location", "postcode", "country", "linkedin", "github", "portfolio",
+        "headerPreferences", "skills", "experience", "projects", "education", "certifications", "spokenLanguages", "globalResumeInstructions",
+        "latexBackbone", "sourceResume", "preferredLanguage", "targetRoles",
+      ];
+      const resumeContentChanged = resumeFields.some(field => JSON.stringify(existing[field] ?? null) !== JSON.stringify(profile[field] ?? null));
+      if (resumeContentChanged) profile.profileVersion = Math.max(existing.profileVersion || 1, profile.profileVersion || 1) + 1;
+      else profile.profileVersion = existing.profileVersion || profile.profileVersion || 1;
+      this.data.profiles[idx] = profile;
     } else {
+      profile = this.normalizeProfile(profile);
       this.data.profiles.push(profile);
     }
     this.saveProfiles(this.data);
@@ -374,8 +394,9 @@ export class ProfilesManager {
     return true;
   }
 
-  public updateActiveProfileTracker(jobKey: string, update: { status: string; cvFile?: string; coverFile?: string; fitRating?: string; notes?: string }) {
-    const profile = this.getActiveProfile();
+  public updateActiveProfileTracker(jobKey: string, update: { status: string; cvFile?: string; coverFile?: string; fitRating?: string; notes?: string }, profileId?: string) {
+    const profile = profileId ? this.getProfile(profileId) : this.getActiveProfile();
+    if (!profile) return;
     if (!profile.tracker) profile.tracker = {};
     profile.tracker[jobKey] = {
       ...profile.tracker[jobKey],

@@ -67,6 +67,16 @@ describe("resume backbone pipeline", () => {
     expect(output).not.toContain("%%WORK_EXPERIENCE%%");
   });
 
+  test("uses real serif font faces while keeping the ATS resume on A4", () => {
+    const backbone = createLatexBackbone();
+    expect(backbone).toContain("\\documentclass[a4paper,10pt]{article}");
+    expect(backbone).toContain("BoldFont=lmroman10-bold.otf");
+    expect(backbone).toContain("ItalicFont=lmroman10-italic.otf");
+    expect(backbone).toContain("SmallCapsFont=lmromancaps10-regular.otf");
+    expect(backbone).toContain("Kerning=Off");
+    expect(backbone).not.toContain("AutoFakeBold");
+  });
+
   test("migrates the generated sans-serif backbone back to the original LaTeX serif default", () => {
     const current = createLatexBackbone();
     const oldSansFontBlock = String.raw`\usepackage{iftex}
@@ -395,8 +405,7 @@ BSc Adult Nursing | University of Manchester | 2015 - 2018
 
     // Cover letter rendering check
     const coverLatex = renderGroundedCoverLetter(experiencedCandidate, job, analysis);
-    expect(coverLatex).toContain("DevOps Engineer position at Qualify Nation Recruitment");
-    expect(coverLatex).not.toContain("Trainee DevOps Engineer");
+    expect(coverLatex).toContain("Trainee DevOps Engineer position at Qualify Nation Recruitment");
     expect(coverLatex).not.toContain("Ref: 7501");
 
     // 3. Headcount, tech laundry list, and plural noun purge
@@ -411,13 +420,18 @@ BSc Adult Nursing | University of Manchester | 2015 - 2018
     };
     const headcountAnalysis = analyzeApplication(experiencedCandidate, headcountJob);
     const headcountDisplayRole = getDisplayRole(experiencedCandidate, headcountJob, headcountAnalysis);
-    expect(headcountDisplayRole).toBe("Senior DevOps Engineer");
+    expect(headcountDisplayRole).toBe("DevOps Engineer");
     expect(headcountDisplayRole).not.toContain("2x");
     expect(headcountDisplayRole).not.toContain("Engineers");
     expect(headcountDisplayRole).not.toContain("AWS, Terraform, Lambda");
 
+    const seniorTitleJob = { ...headcountJob, role: "Senior DevOps Engineer" };
+    const seniorCandidate = { ...experiencedCandidate, headline: "Senior DevOps Engineer" };
+    expect(getDisplayRole(seniorCandidate, seniorTitleJob)).toBe("Senior DevOps Engineer");
+    expect(getDisplayRole(experiencedCandidate, seniorTitleJob)).toBe("DevOps Engineer");
+
     const headcountResumeLatex = renderTailoredResume(experiencedCandidate, headcountJob, headcountAnalysis);
-    expect(headcountResumeLatex).toContain("\\textbf{\\large Senior DevOps Engineer}");
+    expect(headcountResumeLatex).toContain("\\textbf{\\large DevOps Engineer}");
     expect(headcountResumeLatex).not.toContain("2x Senior DevOps Engineers");
 
     // 3. Multi-Track: Dynamics 365 profile protection
@@ -492,9 +506,13 @@ BSc Adult Nursing | University of Manchester | 2015 - 2018
     expect(qaRole).toContain("QA");
     expect(qaRole).not.toContain("Trainee");
     expect(qaRole).not.toContain("Ref: QA-101");
+    for (const title of ["CI/CD Engineer", "UI/UX Designer", "Full-Stack Developer", "Staff Nurse", "Clinical Research Associate"]) {
+      expect(getDisplayRole(experiencedCandidate, { ...job, role: title })).toBe(title);
+    }
+    expect(getDisplayRole(experiencedCandidate, { ...job, role: "Head of Platform Engineering" })).not.toMatch(/^of /i);
   });
 
-  test("deep tailoring updates JD skills but does not invent work experience", async () => {
+  test("deep tailoring keeps job-only skills and work experience out of the resume", async () => {
     const aiService = new AIService({ provider: "builtin" });
     const awsCandidate: CandidateProfile = {
       id: "alex-test",
@@ -559,9 +577,9 @@ BSc Adult Nursing | University of Manchester | 2015 - 2018
     // 1. Test deepAlignCandidateExperience
     const alignedProfile = await aiService.deepAlignCandidateExperience(awsCandidate, azureJob, initialAnalysis, "en");
 
-    expect(alignedProfile.skills.cloud).toContain("Azure");
-    expect(alignedProfile.skills.containers).toContain("Kubernetes (AKS)");
-    expect(alignedProfile.skills.cicd).toContain("Azure DevOps");
+    expect(alignedProfile.skills.cloud).not.toContain("Azure");
+    expect(alignedProfile.skills.containers || []).not.toContain("Kubernetes (AKS)");
+    expect(alignedProfile.skills.cicd || []).not.toContain("Azure DevOps");
 
     const allAlignedBullets = alignedProfile.experience.flatMap(e => e.bullets || []);
     expect(allAlignedBullets.some(b => /Azure|AKS/i.test(b))).toBe(false);
@@ -578,9 +596,12 @@ BSc Adult Nursing | University of Manchester | 2015 - 2018
     const standardCV = await aiService.generateTailoredCV(awsCandidate, azureJob, "en", false);
     const deepCV = await aiService.generateTailoredCV(awsCandidate, azureJob, "en", true);
 
-    // JD skills may be added to the categorized skills section, but should not be
-    // converted into unsupported experience bullets.
-    expect(deepCV).toContain("Azure DevOps");
+    // The headline should match the target role, while unsupported keywords stay out of skills and work history.
+    expect(deepCV).toContain("\\textbf{\\large Azure DevOps Engineer}");
+    const deepWork = deepCV.slice(deepCV.indexOf("\\section{Work Experience}"), deepCV.indexOf("\\section{Technical Skills}"));
+    const deepSkills = deepCV.slice(deepCV.indexOf("\\section{Technical Skills}"), deepCV.indexOf("\\section{Education}"));
+    expect(deepWork).not.toContain("Azure DevOps");
+    expect(deepSkills).not.toContain("Azure DevOps");
     expect(standardCV).not.toContain("Kubernetes manifests for Azure Kubernetes Service (AKS)");
   });
 
@@ -610,7 +631,7 @@ BSc Adult Nursing | University of Manchester | 2015 - 2018
       "At Northstar Cloud, add this point: I earned the CKA certification."
     );
 
-    expect(result.skills.cloud).toContain("Azure");
+    expect(result.skills.cloud).not.toContain("Azure");
     expect(Object.values(result.skills).flat().some(skill => /\bCKA\b/i.test(skill))).toBe(false);
     expect(result.experience[0].bullets).toEqual(["Managed AWS platform services."]);
     expect(result.certifications).toEqual([]);
@@ -660,9 +681,42 @@ BSc Adult Nursing | University of Manchester | 2015 - 2018
     expect(tailored.experience[0].bullets).toEqual(["Maintained AWS platform services."]);
     expect(tailored.experience[1].bullets).toContain("Used Microsoft Azure to automate deployment workflows for an internal product.");
     expect(tailored.skills.cloud).toContain("Azure");
-    expect(tailored.skills.containers).toContain("Kubernetes (AKS)");
-    expect(tailored.skills.cicd || []).toContain("Azure DevOps");
+    expect(tailored.skills.containers || []).not.toContain("Kubernetes (AKS)");
+    expect(tailored.skills.cicd || []).not.toContain("Azure DevOps");
     expect(tailored.certifications).toEqual([]);
+  });
+
+  test("profile-wide instructions apply on normal tailoring and edited education renders from profile facts", async () => {
+    const candidate: CandidateProfile = {
+      id: "global-instructions-candidate",
+      name: "Ajith Example",
+      headline: "Cloud Engineer",
+      email: "ajith@example.com",
+      phone: "",
+      location: "Leeds, United Kingdom",
+      postcode: "",
+      linkedin: "",
+      github: "",
+      visaSponsorshipRequired: false,
+      targetRoles: ["Cloud Engineer"],
+      targetLocations: ["Leeds"],
+      preferredRadiusMiles: 30,
+      minSalary: 0,
+      skills: { cloud: ["AWS"], containers: ["CKA", "Kubernetes"], languages: [], tools: [] },
+      experience: [{ company: "Example Systems", role: "Cloud Engineer", location: "Leeds", startDate: "2022", endDate: "Present", bullets: ["Managed AWS services and Kubernetes workloads."] }],
+      education: [{ degree: "Bachelor of Technology (BTech) in Electrical and Electronics Engineering", institution: "Example University", startDate: "2012", endDate: "2016" }],
+      certifications: [],
+      globalResumeInstructions: "Remove CKA from skills. Format the summary as bullet points."
+    };
+    const job = { company: "Example Employer", role: "Cloud Engineer", location: "Leeds", keySkills: ["AWS"], fullJd: "Cloud Engineer supporting AWS platform services and Kubernetes workloads." };
+    const service = new AIService({ provider: "builtin" });
+    const output = await service.generateTailoredCV(candidate, job, "en", false);
+
+    expect(output).toContain("Bachelor of Technology (BTech) in Electrical and Electronics Engineering");
+    expect(output).not.toContain("CKA");
+    expect(output).toContain("\\resumeItemListStart");
+    await service.generateTailoredCV(candidate, job, "en");
+    expect(service.getLastTailorReport()).toMatchObject({ deepTailored: false });
   });
 
   test("AI tailoring humanizes a user-added fact without changing its employer or dates", async () => {
@@ -689,16 +743,20 @@ BSc Adult Nursing | University of Manchester | 2015 - 2018
     const instructions = "At HealthTech Solutions, add this point: I used Microsoft Azure to automate deployment workflows for an internal product.";
     const service = new AIService({ provider: "openai", openaiApiKey: "test" } as any);
     let capturedPrompt = "";
-    (service as any).generateText = async (prompt: string) => {
+    let capturedSystem = "";
+    (service as any).generateText = async (prompt: string, system: string) => {
       capturedPrompt = prompt;
+      capturedSystem = system;
       return JSON.stringify([
-        { company: "Renamed company", role: "Renamed role", location: "Elsewhere", startDate: "1900", endDate: "1901", bullets: ["Operated AWS platform services."] },
-        { company: "Another company", role: "Another role", location: "Elsewhere", startDate: "1900", endDate: "1901", bullets: ["Built Python automation tools.", "Automated deployment workflows for an internal product with Microsoft Azure.", "Configured AKS and Azure DevOps for the project."] }
+        { id: "1.1", text: "Operated AWS platform services.", company: "Renamed company", startDate: "1900" },
+        { id: "2.1", text: "Built Python automation tools.", role: "Renamed role", endDate: "1901" },
+        { id: "2.2", text: "Automated deployment workflows for an internal product with Microsoft Azure." },
+        { id: "2.3", text: "Configured AKS and Azure DevOps for the project." },
       ]);
     };
 
     const tailored = await service.deepAlignCandidateExperience(candidate, job, analyzeApplication(candidate, job), "en", instructions);
-    expect(capturedPrompt).toContain("Humanizer rules");
+    expect(capturedSystem).toContain("forced triads");
     expect(capturedPrompt).toContain(instructions);
     expect(tailored.experience[0].company).toBe("Northstar Cloud");
     expect(tailored.experience[0].startDate).toBe("2023");
@@ -710,8 +768,8 @@ BSc Adult Nursing | University of Manchester | 2015 - 2018
     expect(tailored.experience[1].bullets).toHaveLength(2);
     expect(tailored.experience.flatMap(item => item.bullets || []).some(bullet => /AKS|Azure DevOps/i.test(bullet))).toBe(false);
     expect(tailored.skills.cloud).toContain("Azure");
-    expect(tailored.skills.containers || []).toContain("Kubernetes (AKS)");
-    expect(tailored.skills.cicd || []).toContain("Azure DevOps");
+    expect(tailored.skills.containers || []).not.toContain("Kubernetes (AKS)");
+    expect(tailored.skills.cicd || []).not.toContain("Azure DevOps");
     expect(tailored.certifications || []).toEqual([]);
   });
 
@@ -738,15 +796,26 @@ BSc Adult Nursing | University of Manchester | 2015 - 2018
       certifications: []
     } as CandidateProfile;
     const service = new AIService({ provider: "openai", openaiApiKey: "test" } as any);
-    (service as any).generateText = async () => JSON.stringify([{
-      company: "Northstar Cloud",
-      role: "Platform Engineer",
-      bullets: ["Maintained AWS infrastructure and delivery pipelines."]
-    }]);
+    const attempts: string[][] = [];
+    (service as any).generateText = async (prompt: string) => {
+      const pending = JSON.parse(prompt.split("\n").at(-1)!);
+      attempts.push(pending.map((item: { id: string }) => item.id));
+      return JSON.stringify(attempts.length === 1 ? [
+        { id: "1.1", text: "Ran AWS EKS clusters and CI/CD pipelines." },
+        { id: "1.2", text: "Automated 500 deployments with Helm and Terraform." },
+      ] : [
+        { id: "1.2", text: "Used Helm and Terraform to automate deployments." },
+      ]);
+    };
     const job = { company: "Myn", role: "Platform Engineer", location: "Remote", fullJd: "AWS platform engineering role." };
     const result = await service.deepAlignCandidateExperience(candidate, job, analyzeApplication(candidate, job));
 
-    expect(result.experience[0].bullets).toEqual(candidate.experience[0].bullets);
+    expect(attempts).toEqual([["1.1", "1.2", "1.3"], ["1.2", "1.3"]]);
+    expect(result.experience[0].bullets).toEqual([
+      "Ran AWS EKS clusters and CI/CD pipelines.",
+      "Used Helm and Terraform to automate deployments.",
+      candidate.experience[0].bullets[2],
+    ]);
     expect(result.experience[0].startDate).toBe("2020");
     expect(result.experience[0].endDate).toBe("Present");
   });
@@ -780,16 +849,37 @@ BSc Adult Nursing | University of Manchester | 2015 - 2018
 
     // 2. Mock AI generation returning an apt, humanly believable title
     const mockAiService = new AIService({ provider: "openai", openaiApiKey: "mock-key" });
-    (mockAiService as any).generateText = async () => "Senior Cloud & Infrastructure Engineer";
+    let titlePrompt = "";
+    (mockAiService as any).generateText = async (prompt: string) => {
+      titlePrompt = prompt;
+      return "Senior Cloud & Infrastructure Engineer";
+    };
 
     const aiTitle = await mockAiService.generateAptJobDesignation(candidate, climbJob);
-    expect(aiTitle).toBe("Senior Cloud & Infrastructure Engineer");
+    expect(aiTitle).toBe("Cloud & Infrastructure Engineer");
+    expect(titlePrompt).toContain("Base the title on the JD's core duties");
+    expect(titlePrompt).toContain(climbJob.fullJd);
     // Ensure it is a natural title that bridges candidate background
     expect(aiTitle).not.toBe(climbJob.role);
 
+    const traineeJob = {
+      ...climbJob,
+      role: "Trainee DevOps Engineer",
+      fullJd: "Develop and support cloud infrastructure, deployment pipelines, and platform operations.",
+    };
+    (mockAiService as any).generateText = async () => "DevOps Engineer Trainee";
+    expect(await mockAiService.generateAptJobDesignation(candidate, traineeJob)).toBe("DevOps Engineer");
+
+    (mockAiService as any).generateText = async () => "Mechanical Engineer";
+    expect(await mockAiService.generateAptJobDesignation(candidate, traineeJob)).toBe("DevOps Engineer");
+
+    (mockAiService as any).generateText = async () => "Product Designer";
+    const unrelatedTitle = await mockAiService.generateAptJobDesignation(candidate, { ...climbJob, role: "Cloud Engineer" });
+    expect(unrelatedTitle).toBe("Cloud Engineer");
+
     // 3. Verify renderTailoredResume uses the custom apt designation directly beneath the name in LaTeX
     const latex = renderTailoredResume(candidate, climbJob, { overallScore: 88, verdict: "Strong Match", matchedKeywords: ["AWS"], gapKeywords: [] } as any, undefined, "en", aiTitle);
-    expect(latex).toContain("\\textbf{\\large Senior Cloud \\& Infrastructure Engineer}");
+    expect(latex).toContain("\\textbf{\\large Cloud \\& Infrastructure Engineer}");
 
     // 4. Verify that if AI fails (throws error), it falls back to local getDisplayRole
     (mockAiService as any).generateText = async () => { throw new Error("API rate limited"); };
@@ -804,9 +894,9 @@ BSc Adult Nursing | University of Manchester | 2015 - 2018
       return "Experienced platform engineer with strong AWS and Kubernetes expertise.";
     };
     const tailoredLatex = await mockAiService.generateTailoredCV(candidate, climbJob, "en", false);
-    expect(tailoredLatex).toContain("\\textbf{\\large Senior Cloud \\& Infrastructure Engineer}");
+    expect(tailoredLatex).toContain("\\textbf{\\large Cloud \\& Infrastructure Engineer}");
     const report = mockAiService.getLastTailorReport();
-    expect(report?.designation).toBe("Senior Cloud & Infrastructure Engineer");
+    expect(report?.designation).toBe("Cloud & Infrastructure Engineer");
   });
 
   test("candidate header customization respects individual header preferences and mobility notes", () => {
@@ -893,7 +983,8 @@ BSc Adult Nursing | University of Manchester | 2015 - 2018
 
   test("generated LaTeX resumes retain the original serif default and ATS Unicode mapping", () => {
     const backbone = createLatexBackbone();
-    expect(backbone).not.toContain("fontspec");
+    expect(backbone).toContain("lmroman10-regular.otf");
+    expect(backbone).toContain("Kerning=Off");
     expect(backbone).not.toContain("Arial");
     expect(backbone).not.toContain("helvet");
     expect(backbone).toContain("\\pdfgentounicode=1");

@@ -304,22 +304,16 @@
 
           <div class="studio-actions-bar" id="studioActionsBar" style="display: none;">
             <div class="action-btn-group">
-              <button class="btn-primary btn-action" id="btnTailor" title="Generate tailored CV and cover letter matching this role">
+              <button class="btn-primary btn-action" id="btnTailor" title="Use AI to tailor your CV to the role using your existing experience and skills">
                 <span class="spinner" id="tailorSpinner" style="display: none; width: 12px; height: 12px; margin-right: 2px;"></span>
                 <svg class="action-svg" id="tailorWandSvg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/>
                 </svg>
-                <span id="btnTailorText">Tailor Application</span>
+                <span id="btnTailorText">Tailor Resume</span>
               </button>
 
-              <button type="button" class="btn-secondary btn-action btn-toggle" id="btnToggleDeepTailor" title="Deep AI Match: Adapts experience bullets & skills to highlight the employer's core requirements and competencies using active-voice humanizer rules">
-                <svg class="action-svg" id="targetStackSvg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <circle cx="12" cy="12" r="10"/>
-                  <path d="m9 12 2 2 4-4" id="targetStackCheck" style="display: none;"/>
-                  <circle cx="12" cy="12" r="3" id="targetStackDot"/>
-                </svg>
-                <span id="targetStackLabel">Deep AI Match</span>
-                <input type="checkbox" id="chkDeepTailor" style="display: none;">
+              <button type="button" class="btn-secondary btn-action" id="btnDeepTailor" title="Ask AI to rewrite the full CV using your saved instructions for this job">
+                <span id="btnDeepTailorText">Deep Tailor</span>
               </button>
 
               <button type="button" class="btn-secondary btn-action" id="btnCustomInstructions" title="Instruct AI on custom adjustments (e.g. emphasize specific tools, reword summary, add achievements)">
@@ -482,7 +476,7 @@
           <div class="form-group checkbox-group">
             <label>
               <input type="checkbox" id="formEnableDeepTailor" />
-              <span>🎯 Deep AI Match & Keyword Infusion (Adapt experience bullets & tech stack to employer requirements)</span>
+              <span>Use Deep Tailor for automatic application drafts</span>
             </label>
           </div>
 
@@ -543,6 +537,43 @@
           <div class="form-group">
             <label>Key Competencies & Skills (Comma-separated)</label>
             <textarea id="formSkills" rows="3" placeholder="e.g. Python, SQL, Financial Modeling, Project Management, React, AWS, Data Analysis"></textarea>
+          </div>
+
+          <div class="form-section-divider" style="margin: 18px 0 12px; border-top: 1px solid var(--border-color); padding-top: 14px;">
+            <div style="font-weight: 650; font-size: 14px; color: var(--text-color);">Résumé details to review and edit</div>
+            <div style="font-size: 11.5px; color: var(--text-muted); margin-top: 4px;">Imported details are editable here before you save the profile. Changes are used in future tailored CVs.</div>
+          </div>
+
+          <div class="form-group">
+            <label>Professional Summary</label>
+            <textarea id="formSummary" rows="4" placeholder="Edit the candidate summary or leave blank to generate it for each role."></textarea>
+          </div>
+          <div class="form-group">
+            <label>Spoken Languages (comma-separated)</label>
+            <input type="text" id="formSpokenLanguages" placeholder="English, Telugu" />
+          </div>
+
+          <div class="form-group profile-record-section">
+            <div class="profile-record-section-heading"><label>Work Experience and Responsibilities</label><button type="button" class="btn-secondary profile-record-add" data-add-profile-record="experience">+ Add role</button></div>
+            <div id="experienceEditorList" class="profile-record-list"></div>
+          </div>
+          <div class="form-group profile-record-section">
+            <div class="profile-record-section-heading"><label>Education</label><button type="button" class="btn-secondary profile-record-add" data-add-profile-record="education">+ Add education</button></div>
+            <div id="educationEditorList" class="profile-record-list"></div>
+          </div>
+          <div class="form-group profile-record-section">
+            <div class="profile-record-section-heading"><label>Certifications</label><button type="button" class="btn-secondary profile-record-add" data-add-profile-record="certification">+ Add certification</button></div>
+            <div id="certificationEditorList" class="profile-record-list"></div>
+          </div>
+          <div class="form-group profile-record-section">
+            <div class="profile-record-section-heading"><label>Projects</label><button type="button" class="btn-secondary profile-record-add" data-add-profile-record="project">+ Add project</button></div>
+            <div id="projectEditorList" class="profile-record-list"></div>
+          </div>
+
+          <div class="form-group" style="margin-top: 18px; padding: 13px; border: 1px solid var(--border-subtle); border-radius: 9px; background: var(--bg-secondary);">
+            <label for="formGlobalResumeInstructions" style="font-weight: 650;">Global résumé instructions for this profile</label>
+            <div style="font-size: 11.5px; color: var(--text-muted); margin: 4px 0 8px;">Applied to every tailored CV for this candidate, across all jobs. Non-empty instructions enable deep AI tailoring for this profile; job-specific instructions can override a conflicting global instruction for that posting.</div>
+            <textarea id="formGlobalResumeInstructions" rows="4" placeholder="For example: Use a concise summary; keep my designation close to each job title; never include CKA; use plain British English."></textarea>
           </div>
 
           <div class="modal-footer">
@@ -1168,7 +1199,7 @@
       </div>
       <div class="modal-body">
         <p style="font-size: 13px; color: var(--text-secondary); margin-bottom: 12px; line-height: 1.5;">
-          Guide the AI on how you want this resume and cover letter curated for <b><span id="instructionTargetCompany">this role</span></b>. Mention lines to change, skills to highlight, or topics to omit.
+          These instructions apply when you use Deep Tailor for <b><span id="instructionTargetCompany">this role</span></b>. Tell the AI what to write, where to put it, or what to leave out.
         </p>
         <div class="form-group">
           <label style="font-size: 12px; font-weight: 600;">Custom Instructions (Optional)</label>
@@ -1186,8 +1217,9 @@
         <button type="button" class="btn-secondary" id="btnClearCustomInstructions" style="font-size: 12px;">Clear Instructions</button>
         <div style="display: flex; gap: 8px;">
           <button type="button" class="btn-secondary" id="btnCancelCustomInstructionsModal">Cancel</button>
+          <button type="button" class="btn-secondary" id="btnSaveCustomInstructions">Save</button>
           <button type="button" class="btn-primary" id="btnSaveAndTailorInstructions">
-            <span>✦ Tailor with Instructions</span>
+            <span>Deep Tailor with Instructions</span>
           </button>
         </div>
       </div>

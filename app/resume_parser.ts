@@ -1,5 +1,6 @@
-import type { CandidateProfile, EducationItem, ProjectItem, WorkExperience } from "./profiles_manager";
+import type { CandidateProfile, CertificationItem, EducationItem, ProjectItem, WorkExperience } from "./profiles_manager";
 import { cleanEducationItem } from "./resume_engine";
+import { CERTIFICATION_HEADINGS, parseCertification } from "./resume_instructions";
 import { sanitizeAndCategorizeSkills, detectProfessionDomain, calculateTotalYearsExperience } from "./taxonomy";
 
 export interface ResumeParseResult {
@@ -14,7 +15,8 @@ const SECTION_NAMES = [
   "projects", "technical projects", "key projects", "notable projects",
   "skills", "technical skills", "key skills", "core skills", "core competencies", "technical competencies", "competencies", "skills & competencies", "tools & technologies", "technologies",
   "education", "academic background", "qualifications",
-  "certifications", "licenses", "courses", "awards"
+  ...CERTIFICATION_HEADINGS.map(heading => heading.toLowerCase()), "licenses", "courses", "awards",
+  "ausbildung", "educación", "formation", "istruzione e formazione", "opleiding",
 ];
 
 export function cleanTextArtifacts(rawText: string): string {
@@ -226,6 +228,14 @@ function sectionSlice(lines: string[], names: string[]): string[] {
   if (start < 0) return [];
   const end = lines.findIndex((line, index) => index > start && SECTION_NAMES.includes(line.toLowerCase().replace(/^[-•*0-9.]+\s*/, "").replace(/[:•-]/g, "").trim()));
   return lines.slice(start + 1, end < 0 ? lines.length : end);
+}
+
+function certificationItems(lines: string[]): CertificationItem[] {
+  const section = sectionSlice(lines, CERTIFICATION_HEADINGS.map(heading => heading.toLowerCase()));
+  return section.flatMap(line => {
+    const item = parseCertification(line);
+    return item ? [item] : [];
+  });
 }
 
 function skillGroups(rawText: string) {
@@ -598,7 +608,7 @@ export function parseResumeDeterministically(rawText: string): ResumeParseResult
       experience: experiences,
       projects,
       education: educationItems(rawText),
-      certifications: [],
+      certifications: certificationItems(lines),
     },
     warnings,
     confidence: Math.min(100, Math.round((populated / 7) * 100)),

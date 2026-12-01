@@ -1,0 +1,230 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { createContext, runInContext } from "node:vm";
+
+const appSource = readFileSync(join(import.meta.dir, "../public/app.js"), "utf-8");
+const uiFunctions = (start: string, end: string) => appSource.slice(appSource.indexOf(start), appSource.indexOf(end));
+const response = (body: object, status = 200) => new Response(JSON.stringify(body), { status });
+const profile = { id: "alex", name: "Alex Example" };
+const anotherProfile = { id: "sam", name: "Sam Example" };
+const posting = (id: string) => ({
+  id,
+  title: "Platform Engineer",
+  company: "Example Engineering",
+  url: `https://example.test/jobs/${id}`,
+  status: "drafted",
+  ignored: false,
+  cv_file: "",
+  cover_file: "",
+  user_instructions: "",
+});
+
+function pendingBrowser(fetchPath: string, first = posting("a"), second = posting("b")) {
+  const otherCandidate = posting(first.id);
+  const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const controls: string[] = [];
+  const toasts: string[] = [];
+  let respond!: (value: Response) => void;
+  const browser = createContext({
+    activeProfile: profile, selectedJob: first, activeTailoredData: null, allJobs: [first, second],
+    profileJobsCache: { [profile.id]: [first, second], [anotherProfile.id]: [otherCandidate] },
+    currentTab: "tab-cv", scenarioInput: { value: "Update the CV." }, scenarioSpinner: { style: {} },
+    scenarioBtnText: {}, btnScenarioRun: { disabled: false }, scenarioStatus: {},
+    renderJobs() {}, updateBadgeCounts() {}, renderStudioTabContent() {}, updateInstructionsButton() {},
+    updateApplicationStatusControls: (job: { id: string }) => controls.push(job.id),
+    showToast: (message: string) => toasts.push(message),
+    console,
+    fetch(url: string, options: RequestInit) {
+      expect(url).toBe(fetchPath);
+      calls.push({ url, body: JSON.parse(String(options.body)) });
+      return new Promise<Response>(resolve => { respond = resolve; });
+    },
+  });
+  return { browser, calls, toasts, controls, first, second, otherCandidate, finish: (value: Response) => respond(value) };
+}
+
+describe("application workspace races", () => {
+  test("Scenario edits update the original job and leave a more recently saved instruction intact", async () => {
+    const { browser, calls, controls, first, second, finish } = pendingBrowser("/api/ai/scenario");
+    runInContext(uiFunctions("async function runScenarioPrompt(", "let providerModelsCache"), browser);
+    const pending = runInContext("runScenarioPrompt()", browser);
+    browser.selectedJob = second;
+    first.user_instructions = "Newest saved instruction";
+    finish(response({
+      success: true, action: "edit_application", jobId: first.id, profileId: profile.id,
+      status: "applied", cvPath: "cv/alex/a.tex", coverPath: "", tailored_score: 0,
+      user_instructions: "Older scenario instruction", explanation: "Updated CV.",
+    }));
+    await pending;
+    expect(calls[0].body).toMatchObject({ jobId: first.id, profileId: profile.id });
+    expect(first).toMatchObject({
+      status: "applied", cv_file: "cv/alex/a.tex", cover_file: "", user_instructions: "Newest saved instruction", tailored_score: 0,
+    });
+    expect(second).toMatchObject({ status: "drafted", cv_file: "", cover_file: "", user_instructions: "" });
+    expect(browser.selectedJob).toBe(second);
+    expect(browser.activeTailoredData).toBeNull();
+    expect(controls).toEqual([]);
+  });
+
+  test("Scenario edits preserve the other profile's copy of the same posting", async () => {
+    const { browser, first, otherCandidate, finish } = pendingBrowser("/api/ai/scenario");
+    runInContext(uiFunctions("async function runScenarioPrompt(", "let providerModelsCache"), browser);
+    const pending = runInContext("runScenarioPrompt()", browser);
+    browser.activeProfile = anotherProfile;
+    browser.selectedJob = otherCandidate;
+    browser.allJobs = [otherCandidate];
+    finish(response({
+      success: true, action: "edit_application", jobId: first.id, profileId: profile.id,
+      cvPath: "cv/alex/a.tex", coverPath: "", user_instructions: "Keep with Alex.",
+    }));
+    await pending;
+    expect(first.cv_file).toBe("cv/alex/a.tex");
+    expect(first.user_instructions).toBe("Keep with Alex.");
+    expect(otherCandidate.cv_file).toBe("");
+    expect(otherCandidate.user_instructions).toBe("");
+    expect(browser.activeTailoredData).toBeNull();
+  });
+
+  test("applying and ignoring are scoped to the originating posting and candidate", async () => {
+    const { browser, calls, controls, first, second, otherCandidate, finish } = pendingBrowser("/api/status");
+    runInContext(uiFunctions("async function updatePostingStatus(", "function copyOutreachMessage("), browser);
+    const apply = runInContext("markCurrentJobApplied()", browser);
+    browser.selectedJob = second;
+    finish(response({ success: true, status: "applied" }));
+    await apply;
+    expect(calls[0].body).toMatchObject({ jobId: first.id, profileId: profile.id, status: "applied" });
+    expect(first.status).toBe("applied");
+    expect(second.status).toBe("drafted");
+
+    browser.selectedJob = first;
+    const ignore = runInContext("toggleCurrentJobIgnored()", browser);
+    browser.activeProfile = anotherProfile;
+    browser.selectedJob = otherCandidate;
+    browser.allJobs = [otherCandidate];
+    finish(response({ success: true, status: "ignored" }));
+    await ignore;
+    expect(calls[1].body).toMatchObject({ jobId: first.id, profileId: profile.id, status: "ignored" });
+    expect(first).toMatchObject({ status: "ignored", ignored: true });
+    expect(otherCandidate).toMatchObject({ status: "drafted", ignored: false });
+    expect(controls).toEqual([]);
+  });
+
+  test("a late CV fetch cannot replace the same posting's preview in another profile", async () => {
+    const cvContainer = { innerHTML: "" };
+    const first = { ...posting("a"), cv_file: "cv/alex/a.tex" };
+    const second = { ...posting("a"), cv_file: "cv/sam/a.tex" };
+    const requests: Array<(value: Response) => void> = [];
+    const browser = createContext({
+      selectedJob: first, activeProfile: profile, currentTab: "tab-cv", currentDocLang: "native",
+      currentCVViewMode: "visual", documentRenderRequest: 0, activeTailoredData: null, studioContent: {},
+      document: { getElementById: (id: string) => id === "cvContainer" ? cvContainer : null },
+      escapeHtml: (value: string) => value, renderVisualCVHtml: (value: string) => value,
+      tailoringForSelection: () => false, console,
+      fetch: () => new Promise<Response>(resolve => { requests.push(resolve); }),
+    });
+    runInContext(uiFunctions("function safePdfPart(", "function cleanLatexText(")
+      + uiFunctions("async function renderCVTab(", "async function renderCoverTab("), browser);
+    const oldPreview = runInContext("renderCVTab()", browser);
+    browser.activeProfile = anotherProfile;
+    browser.selectedJob = second;
+    const newPreview = runInContext("renderCVTab()", browser);
+    requests[1](response({ content: "Sam's profile CV" }));
+    await newPreview;
+    requests[0](response({ content: "Alex's profile CV" }));
+    await oldPreview;
+    expect(cvContainer.innerHTML).toBe("Sam's profile CV");
+  });
+});
+
+function pdfBrowser(options: { compile?: Response; copy?: Response[]; confirm?: boolean } = {}) {
+  const selectedJob = {
+    ...posting("a"), cv_file: "cv/main_alex_platform_0123456789ab_de.tex",
+    cv_english_file: "cv/main_alex_platform_0123456789ab_en.tex",
+    cover_file: "cover_letters/main_alex_platform_0123456789ab_de.tex",
+    cover_english_file: "", resume_language: "de",
+  };
+  const toasts: string[] = [];
+  const calls: Array<{ url: string; body?: Record<string, unknown> }> = [];
+  const browser = createContext({
+    activeProfile: profile, selectedJob, currentDocLang: "english", activeTailoredData: null,
+    document: { getElementById: () => null }, window: { confirm: () => options.confirm ?? false },
+    showToast: (message: string) => toasts.push(message),
+    console,
+    async fetch(url: string, req?: RequestInit) {
+      const body = req?.body ? JSON.parse(String(req.body)) : undefined;
+      calls.push({ url, body });
+      if (url.startsWith("/api/document?")) return response({ content: "LaTeX from the selected edition" });
+      if (url === "/api/compile") {
+        return options.compile || response({
+          success: true, filename: body.filename, repoPath: `cv/${body.filename}`, atsValidation: { status: "passed" },
+        });
+      }
+      if (url === "/api/save-to-downloads") return options.copy?.shift() || response({ success: true, filename: body.filename });
+      if (url === "/api/open-file") return response({ success: true });
+      throw new Error(`Unexpected request to ${url}`);
+    },
+  });
+  runInContext(uiFunctions("function safePdfPart(", "function cleanLatexText(")
+    + uiFunctions("async function downloadPDF(", "async function revealInFinder("), browser);
+  return { browser, calls, toasts, selectedJob };
+}
+
+describe("PDF editions and export feedback", () => {
+  test("English edition uses the stored path after reload and keeps the candidate export name", async () => {
+    const { browser, calls, toasts, selectedJob } = pdfBrowser();
+    expect(runInContext('applicationDocument("cover")', browser)).toMatchObject({
+      path: selectedJob.cover_file, isDual: false, english: false, languageName: "German",
+    });
+    await runInContext('downloadPDF("cv")', browser);
+    expect(new URL(calls[0].url, "http://localhost").searchParams.get("path")).toBe(selectedJob.cv_english_file);
+    expect(calls[1].body).toMatchObject({
+      filename: "cv_alex_0123456789ab_CV_EN.pdf", profileId: profile.id, jobId: selectedJob.id,
+    });
+    expect(calls[2].body).toMatchObject({ filename: "alex_example_CV.pdf", overwrite: false });
+    expect(toasts.at(-1)).toContain("PDF saved to Downloads as alex_example_CV.pdf.");
+  });
+
+  test("declining replacement leaves the existing file without a success toast or viewer launch", async () => {
+    const { browser, calls, toasts } = pdfBrowser({ copy: [response({ success: false }, 409)] });
+    await runInContext('downloadPDF("cv")', browser);
+    expect(calls.filter(call => call.url === "/api/save-to-downloads")).toHaveLength(1);
+    expect(calls.some(call => call.url === "/api/open-file")).toBe(false);
+    expect(toasts.at(-1)).toBe("Download cancelled. The existing file was kept.");
+  });
+
+  test("accepted replacement retries once and reports success after the copy", async () => {
+    const { browser, calls, toasts } = pdfBrowser({ confirm: true, copy: [response({ success: false }, 409)] });
+    await runInContext('downloadPDF("cv")', browser);
+    expect(calls.filter(call => call.url === "/api/save-to-downloads").map(call => call.body?.overwrite)).toEqual([false, true]);
+    expect(toasts.at(-1)).toContain("PDF saved to Downloads");
+  });
+
+  test("failed PDF copy reports the failure even after the text check passes", async () => {
+    const { browser, calls, toasts } = pdfBrowser({ copy: [response({ success: false, error: "Unable to write" }, 500)] });
+    await runInContext('downloadPDF("cv")', browser);
+    expect(calls.some(call => call.url === "/api/open-file")).toBe(false);
+    expect(toasts.at(-1)).toContain("could not be saved to Downloads");
+    expect(toasts.some(message => message.includes("PDF saved to Downloads"))).toBe(false);
+  });
+
+  test("opening a failed compilation never copies LaTeX to Downloads", async () => {
+    const { browser, calls, toasts } = pdfBrowser({ compile: response({ success: false, error: "LaTeX error" }, 422) });
+    await runInContext('openInPreview("cv")', browser);
+    expect(calls.some(call => call.url === "/api/save-to-downloads")).toBe(false);
+    expect(toasts.at(-1)).toContain("PDF compilation failed");
+  });
+
+  test("a failed source fallback reports both the compilation and copy errors", async () => {
+    const { browser, calls, toasts } = pdfBrowser({
+      compile: response({ success: false, error: "LaTeX error" }, 422),
+      copy: [response({ success: false, error: "Unable to write" }, 500)],
+    });
+    await runInContext('downloadPDF("cv")', browser);
+    expect(calls.find(call => call.url === "/api/save-to-downloads")?.body).toMatchObject({
+      filename: "alex_example_CV.tex", overwrite: false,
+    });
+    expect(toasts.at(-1)).toContain("PDF compilation failed");
+    expect(toasts.at(-1)).toContain("Could not save the LaTeX source to Downloads");
+  });
+});
