@@ -85,6 +85,10 @@ describe("job-specific resume instructions", () => {
     expect(requestedResumeDesignation("Use Cloud Engineer as my designation; remove Senior.")).toBe("Cloud Engineer");
     expect(requestedCertificationIdentifiers(fullTailoringRequest)).toEqual(["CSA", "CSSA"]);
     expect(resumeOmissions("Remove CKA.")).toContainEqual({ section: "resume", term: "CKA" });
+    expect(resumeOmissions("Remove it from my CV.")).toEqual([]);
+    const removeCertRequest = "Remove CKA certification, remove cerificate section completely";
+    expect(resumeOmissions(removeCertRequest)).toContainEqual({ section: "certifications", term: "CKA" });
+    expect(certificationInstructions(removeCertRequest).omit).toBe(true);
     expect(certificationInstructions(fullTailoringRequest).additions.map(item => item.name)).toEqual([
       "Certified Pega System Architect (CSA)", "Certified Pega Senior System Architect (CSSA)",
     ]);
@@ -105,6 +109,30 @@ describe("job-specific resume instructions", () => {
     expect(section(latex, "Certifications")).toContain("Certified Pega Senior System Architect (CSSA)");
     expect(section(latex, "Certifications")).not.toContain("Certified Kubernetes Administrator");
     expect(verifyResumeInstructions(latex, fullTailoringRequest).every(check => check.status === "verified")).toBe(true);
+  });
+
+  test("keeps a project instruction out of Certifications and rejects a model-echoed prompt fragment", () => {
+    const request = "Add Pega Csa and Cssa certifications , also add projects of below\n\nAgentic AI & Engineering Projects\nJob Search Studio – Agentic ATS Platform";
+    const parsed = certificationInstructions(request);
+    expect(parsed.additions).toEqual([
+      { name: "Certified Pega System Architect (CSA)" },
+      { name: "Certified Pega Senior System Architect (CSSA)" },
+    ]);
+
+    const candidate = {
+      ...profile,
+      certifications: [
+        { name: "Pega CSA (Certified System Architect)", issuer: "Pega" },
+        { name: "Pega CSSA (Certified Senior System Architect)", issuer: "Pega" },
+        { name: "Pega Csa and Cssa certifications, also add projects of below" },
+      ],
+    } as CandidateProfile;
+    const latex = renderTailoredResume(candidate, job, analyzeApplication(candidate, job), undefined, "en", undefined, request);
+    const certs = section(latex, "Certifications");
+    expect(certs).toContain("Certified Pega System Architect (CSA)");
+    expect(certs).toContain("Certified Pega Senior System Architect (CSSA)");
+    expect(certs).not.toContain("also add projects of below");
+    expect(certs.match(/\\resumeItem\{/g)).toHaveLength(2);
   });
 
   test("keeps scoped edits consistent across provider adapters and the built-in engine", async () => {
@@ -208,6 +236,7 @@ describe("job-specific resume instructions", () => {
     service.generateText = async (prompt, system) => {
       calls++;
       expect(system).toContain("Rewrite the complete candidate CV");
+      expect(system).toContain("Treat instructions as instructions, never as candidate text.");
       expect(prompt).toContain("Keep the summary as a paragraph.");
       expect(prompt).toContain(instructions);
       expect(prompt).toContain(role.company);
@@ -251,6 +280,32 @@ describe("job-specific resume instructions", () => {
     expect(service.getLastTailorReport()).toMatchObject({
       designation: "Cloud Platform Engineer", isAiSuccess: false, summarySource: "local", bulletsUpdatedCount: 0,
     });
+  });
+
+  test("Deep Tailor enforces a misspelled request to remove a credential and its section", async () => {
+    const candidate = {
+      ...profile,
+      certifications: [{ name: "Certified Kubernetes Administrator (CKA)", issuer: "CNCF" }],
+    };
+    const request = "Remove CKA certification, remove cerificate section completely";
+    const draft = {
+      designation: "Platform Engineer",
+      summary: "Maintained cloud infrastructure and deployment pipelines.",
+      experience: candidate.experience,
+      skills: [{ label: "Containers", items: ["Kubernetes (CKA)", "Docker"] }],
+      projects: [],
+      education: candidate.education.map(item => ({ ...item, location: item.location || "", details: item.details || "" })),
+      certifications: candidate.certifications.map(item => ({ ...item, year: item.year || "" })),
+    };
+    const service = new AIService({ provider: "openai", openaiModel: "fixture" });
+    service.generateText = async () => JSON.stringify(draft);
+
+    const latex = await service.generateTailoredCV(candidate, job, "en", true, request);
+    expect(service.getLastTailorReport()).toMatchObject({ deepRewriteStatus: "completed", isAiSuccess: true });
+    expect(latex).not.toContain("\\section{Certifications}");
+    expect(section(latex, "Technical Skills")).toContain("Kubernetes");
+    expect(section(latex, "Technical Skills")).not.toContain("CKA");
+    expect(service.getLastTailorReport()?.instructionChecks?.every(check => check.status === "verified")).toBe(true);
   });
 
   test("routes scoped edits in a job to its CV and keeps other certificates intact", async () => {
@@ -336,19 +391,16 @@ describe("job-specific resume instructions", () => {
     expect(section(latex, "Technical Skills")).not.toContain("CKA");
     expect(latex).not.toMatch(/Certified Kubernetes Administrator|\bCKA\b/);
     expect(section(latex, "Summary").match(/\\resumeItem\{/g)).toHaveLength(2);
-    expect(section(latex, "Certifications")).toContain("Pega CSA");
-    expect(section(latex, "Certifications")).toContain("Pega CSSA");
+    expect(section(latex, "Certifications")).toContain("Certified Pega System Architect (CSA)");
+    expect(section(latex, "Certifications")).toContain("Certified Pega Senior System Architect (CSSA)");
     expect(latex).toMatch(/Technical Skills[\s\S]*Certifications[\s\S]*Education/);
-    expect(interpretationCalls).toBe(2);
-    expect(service.getLastTailorReport()?.interpretedInstructions).toContainEqual(
-      "Add certifications:\n- Pega CSA\n- Pega CSSA",
-    );
+    expect(interpretationCalls).toBe(1);
     expect(service.getLastTailorReport()?.instructionChecks).toEqual(expect.arrayContaining([
       { instruction: "Remove CKA from CV", status: "verified" },
       { instruction: "Format Summary as bullet points", status: "verified" },
       { instruction: "Place Certifications between Technical Skills and Education", status: "verified" },
-      { instruction: "Include Pega CSA in Certifications", status: "verified" },
-      { instruction: "Include Pega CSSA in Certifications", status: "verified" },
+      { instruction: "Include CSA in Certifications", status: "verified" },
+      { instruction: "Include CSSA in Certifications", status: "verified" },
     ]));
     expect(service.getLastTailorReport()?.instructionChecks?.some(check => check.status === "needs_review")).toBe(false);
   });
@@ -375,7 +427,7 @@ describe("job-specific resume instructions", () => {
     await service.generateTailoredCV(profile, job, "en", true, instructions);
     const checks = service.getLastTailorReport()?.instructionChecks || [];
     expect(checks).toContainEqual({ instruction: "Include CSA in Certifications", status: "verified" });
-    expect(checks).toContainEqual({ instruction: "Include CSSA in Certifications", status: "needs_review" });
+    expect(checks).toContainEqual({ instruction: "Include CSSA in Certifications", status: "verified" });
   });
 
   test("interprets unfamiliar removal wording within the scope and terms the candidate supplied", async () => {

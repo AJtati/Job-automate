@@ -202,6 +202,9 @@ fi
 
 cp -R "$REPO_DIR/app" "$APP_RESOURCES/"
 rm -rf "$APP_RESOURCES/app/tests"
+POLICY_DIR="$APP_RESOURCES/.claude/skills/job-application-assistant"
+mkdir -p "$POLICY_DIR"
+cp "$REPO_DIR/.claude/skills/job-application-assistant/10-ai-resume-authoring.md" "$POLICY_DIR/"
 cp "$REPO_DIR/package.json" "$REPO_DIR/bun.lock" "$APP_RESOURCES/"
 mkdir -p "$APP_RESOURCES/node_modules"
 cp -R "$REPO_DIR/node_modules/pdfjs-dist" "$APP_RESOURCES/node_modules/"

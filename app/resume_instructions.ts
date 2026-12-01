@@ -5,6 +5,10 @@ export const CERTIFICATION_HEADINGS = ["Certifications", "Zertifizierungen", "Ce
 
 export type ResumeOmission = { section: "skills" | "certifications" | "summary" | "experience" | "resume"; term: string };
 
+function normalizeResumeInstructionText(instructions: string): string {
+  return instructions.replace(/\bcerificat(e|ion)(s?)\b/gi, (_match, ending: string, plural: string) => `certificat${ending.toLowerCase()}${plural.toLowerCase()}`);
+}
+
 const SPONSORSHIP_DISCLOSURE_TERMS = /\b(?:visa|visum|visto|sponsor\w*|patrocin\w*|parrain\w*|work\s+authori[sz]ation|right\s+to\s+work|skilled\s+worker|permiso\s+de\s+trabajo|autorizaci[oó]n\s+(?:para\s+)?trabajar|droit\s+au\s+travail|autorisation\s+de\s+travail|arbeitserlaubnis|arbeitsgenehmigung|aufenthaltsgenehmigung|permesso\s+di\s+soggiorno|werkvergunning|recht\s+om\s+te\s+werken)\b/i;
 
 export function containsSponsorshipDisclosure(text = ""): boolean {
@@ -34,6 +38,7 @@ export function possibleRemovalScopes(clause: string): ResumeOmission["section"]
 }
 
 export function resumeOmissions(instructions = ""): ResumeOmission[] {
+  instructions = normalizeResumeInstructionText(instructions);
   const sections: Record<string, ResumeOmission["section"]> = {
     skills: "skills", "technical skills": "skills", tools: "skills",
     certification: "certifications", certifications: "certifications", certificate: "certifications", certificates: "certifications", certs: "certifications",
@@ -44,7 +49,8 @@ export function resumeOmissions(instructions = ""): ResumeOmission[] {
   const omissions: ResumeOmission[] = [];
   const sameTerm = (first: string, second: string) => matchesResumeOmission(first, second) && matchesResumeOmission(second, first);
   const addOmission = (section: ResumeOmission["section"], term: string) => {
-    if (term && !omissions.some(edit => edit.section === section && sameTerm(edit.term, term))) {
+    const genericTargets = /^(?:it|them|this|that|these|those|something|anything|everything|all|any)$/i;
+    if (term && !genericTargets.test(term.trim()) && !omissions.some(edit => edit.section === section && sameTerm(edit.term, term))) {
       omissions.push({ section, term });
     }
   };
@@ -57,7 +63,7 @@ export function resumeOmissions(instructions = ""): ResumeOmission[] {
   const cleanTerm = (term: string) => term
     .replace(/^(?:(?:any|all|the|my)\s+)*(?:mentions? of\s+|references? to\s+)?/i, "")
     .replace(/^["'“‘]|["'”’]$/g, "").trim();
-  for (const clause of instructions.split(/[;\n]|[.!?](?=\s|$)|\s+and\s+(?=(?:remove|delete|omit|hide|exclude)\b)/i)) {
+  for (const clause of instructions.split(/[,;]\s*(?=(?:please\s+)?(?:remove|delete|omit|drop|hide|exclude|take out|take|get rid of|leave out)\b)|[\n;]|[.!?](?=\s|$)|\s+and\s+(?=(?:remove|delete|omit|hide|exclude)\b)/i)) {
     const match = clause.trim().match(/^(?:(?:please|also|then)\s+)*(remove|delete|omit|drop|hide|exclude|take out|take|get rid of|leave out|(?:never|do not|don['’]t) (?:include|mention|list|show)|keep|retain|restore|include)\s+(.+)$/i);
     if (!match) continue;
     const target = match[2].trim();
@@ -75,6 +81,7 @@ export function resumeOmissions(instructions = ""): ResumeOmission[] {
         } else addOmission(section, term);
       }
     } else if (!restore) {
+      if (/^(?:(?:the|any|all|my)\s+)*(?:certifications?|certificates?|certs)\s+section(?:\s+(?:completely|entirely|altogether))?$/i.test(target)) continue;
       const credential = target.match(/^(?:the\s+|my\s+)?(?:(.+?)\s+(?:certification|certificate)|(?:certification|certificate)\s+(.+))$/i);
       if (credential) addOmission("certifications", cleanTerm(credential[1] || credential[2]));
       else {
@@ -138,12 +145,20 @@ export function parseCertification(text: string): CertificationItem | undefined 
   return { name: name.trim().replace(/\.$/, ""), issuer: fields.join(", ").trim().replace(/\.$/, ""), ...(year ? { year } : {}) };
 }
 
+export function looksLikeCertificationPromptLeak(value: string): boolean {
+  return /\b(?:also\s+)?(?:add|include|remove|delete|omit|place|put|write|spell|change|update)\b.{0,120}\b(?:projects?|skills?|summary|responsibilities|experience|below|above|following|resume|cv)\b/i.test(value) ||
+    /\bcertifications?\b\s*[,;]\s*(?:also|and)\b/i.test(value);
+}
+
 export function requestedCertificationIdentifiers(instructions = ""): string[] {
   const clauses = instructions.split(/\r?\n|(?<=[.!?])\s+/);
   const identifiers = clauses
     .filter(clause => /\b(?:certificates?|certif\w*|cerification)\b/i.test(clause) &&
       /\b(?:add|include|place|put|insert|list|show|restore|have|hold|earned|completed)\b/i.test(clause))
-    .flatMap(clause => [...clause.matchAll(/\b[A-Z\d]{2,12}\b/g)].map(match => match[0]));
+    .flatMap(clause => [
+      ...[...clause.matchAll(/\b[A-Z\d]{2,12}\b/g)].map(match => match[0]),
+      ...Object.keys(FULL_FORM_CREDENTIALS).filter(identifier => new RegExp(`\\b${identifier}\\b`, "i").test(clause)),
+    ]);
   return [...new Set(identifiers)];
 }
 
@@ -222,11 +237,12 @@ export function requestedSummaryKeywords(instructions = ""): string[] {
 }
 
 export function certificationInstructions(instructions = "") {
+  instructions = normalizeResumeInstructionText(instructions);
   let omit = false;
   let include = false;
   let readingList = false;
   const additions: CertificationItem[] = [];
-  for (const line of instructions.split(/\r?\n|;\s*|(?<=[.!?])\s+(?=(?:please\s+)?(?:no|without|add|include|show|restore|list|remove|omit|exclude|skip|hide|leave out|do not|don't)\b)/i)) {
+  for (const line of instructions.split(/\r?\n|;\s*|,\s*(?=(?:please\s+)?(?:(?:also|then)\s+)?(?:add|include|show|restore|list|remove|omit|exclude|skip|hide|leave out|do not|don't|write|spell|create|update|change|set|format)\b)|\s+(?:and|also)\s+(?=(?:please\s+)?(?:add|include|show|restore|list|remove|omit|exclude|skip|hide|leave out|do not|don't|write|spell|create|update|change|set|format)\b)|(?<=[.!?])\s+(?=(?:please\s+)?(?:no|without|add|include|show|restore|list|remove|omit|exclude|skip|hide|leave out|do not|don't)\b)/i)) {
     if (!resumeOmissions(line).some(edit => edit.section !== "resume") && /\b(?:no|without)\s+(?:any\s+)?cert(?:ificat(?:e|ion))?s?\b|\b(?:remove|omit|exclude|skip|leave out|hide|do not (?:add|include|show)|don['’]t (?:add|include|show))\s+(?:the\s+|any\s+|my\s+|all\s+)?cert(?:ificat(?:e|ion))?s?\b/i.test(line)) {
       omit = true;
       include = false;
@@ -252,14 +268,18 @@ export function certificationInstructions(instructions = "") {
     if (!details || /^[.!?]$|^(?:please|(?:to|above|below|under|after|before|between|and|as)\b.*)[.!?]?$/i.test(details)) continue;
     if (/\b(?:certificates?|certifications?|certs)\s+section\b|\b(?:write|spell)\b|\bfull forms?\b|\b(?:them|it)\s+in\b/i.test(details)) continue;
     const item = parseCertification(details);
-    if (item) additions.push(item);
+    const credentialBundle = requestedCertificationIdentifiers(line).length > 1;
+    if (item && !credentialBundle && !looksLikeCertificationPromptLeak(item.name)) additions.push(item);
   }
   const fullFormRequest = asksForFullCredentialNames(instructions) &&
     /\b(?:certificates?|certif\w*|cerification)\b/i.test(instructions) &&
     /\b(?:add|include|place|put|insert|list|show|restore|have|hold|earned|completed)\b/i.test(instructions);
-  if (fullFormRequest && !omit) {
-    for (const identifier of requestedCertificationIdentifiers(instructions)) {
-      const name = FULL_FORM_CREDENTIALS[identifier.toUpperCase()];
+  const namedCredentialRequest = /\b(?:certificates?|certif\w*|cerification)\b/i.test(instructions) &&
+    /\b(?:add|include|place|put|insert|list|show|restore|have|hold|earned|completed)\b/i.test(instructions);
+  if ((fullFormRequest || namedCredentialRequest) && !omit) {
+    const identifiers = requestedCertificationIdentifiers(instructions);
+    for (const identifier of identifiers) {
+      const name = FULL_FORM_CREDENTIALS[identifier.toUpperCase()] || (identifiers.length > 1 ? identifier : undefined);
       if (name && !additions.some(item => item.name.toLowerCase() === name.toLowerCase())) additions.push({ name });
     }
     if (additions.length) include = true;

@@ -2,7 +2,7 @@ import type { ApplicationAnalysis, JobInput } from "./application_engine";
 import { buildGroundedSummary, applyUserInstructionsToSummary, applyUserInstructionsToCoverLetter, rankExperienceForJob } from "./application_engine";
 import type { CandidateProfile, WorkExperience } from "./profiles_manager";
 import { detectProfessionDomain, sanitizeAndCategorizeSkills } from "./taxonomy";
-import { certificationInstructions, containsResumeTerm, matchesResumeOmission, omitFromSkills, omitSponsorshipDisclosureFromCoverLetter, resumeOmissions, summaryFormat, summarySentences } from "./resume_instructions";
+import { certificationInstructions, containsResumeTerm, looksLikeCertificationPromptLeak, matchesResumeOmission, omitFromSkills, omitSponsorshipDisclosureFromCoverLetter, resumeOmissions, summaryFormat, summarySentences } from "./resume_instructions";
 
 const TOKENS = {
   header: "%%CANDIDATE_HEADER%%",
@@ -1012,8 +1012,10 @@ export function renderTailoredResume(
   const omissions = resumeOmissions(userInstructions);
   const omits = (section: string, text: string) => omissions.some(edit =>
     (edit.section === section || edit.section === "resume") && matchesResumeOmission(text, edit.term));
-  const certificateList = certOptions.omit ? [] : [...(profile.certifications || [])];
+  const certificateList = certOptions.omit ? [] : [...(profile.certifications || [])]
+    .filter(item => !looksLikeCertificationPromptLeak(item.name));
   for (const item of certOptions.additions) {
+    if (looksLikeCertificationPromptLeak(item.name)) continue;
     const acronym = item.name.match(/\((CSA|CSSA)\)/i)?.[1];
     const equivalentIndex = acronym ? certificateList.findIndex(existing => containsResumeTerm(existing.name, acronym)) : -1;
     if (equivalentIndex >= 0) {
@@ -1082,8 +1084,10 @@ export function renderTailoredResume(
   if (!educationContent) backbone = removeEmptyBackboneSection(backbone, TOKENS.education);
   const displayRole = customDisplayRole || getDisplayRole(profile, job, analysis);
   const skillsContent = draft
-    ? renderSkillRows(Object.entries(profile.skills).flatMap(([label, values]) =>
-        values?.length ? [[escapeLatex(label), values] as [string, string[]]] : []))
+    ? renderSkillRows(Object.entries(profile.skills).flatMap(([label, values]) => {
+        const visibleValues = (values || []).map(skill => omitFromSkills(skill, omitSkill)).filter(Boolean);
+        return visibleValues.length ? [[escapeLatex(label), visibleValues] as [string, string[]]] : [];
+      }))
     : skills(profile, analysis, resolvedLang, omitSkill);
   if (draft && !skillsContent) {
     backbone = backbone.replace(`\\section{${pack.skillsTitle}}\n${TOKENS.skills}\n`, "");
