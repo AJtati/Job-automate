@@ -9,7 +9,8 @@ import { generateScoreCheckedCv, makeCvComparison } from "../cv_scoring";
 import { extractPdfText } from "../pdf_text_extractor";
 import type { CandidateProfile } from "../profiles_manager";
 import { renderTailoredResume } from "../resume_engine";
-import { certificationInstructions, containsResumeTerm, declaredResumeSkills, experienceKeywords, requestedCertificationIdentifiers, requestedResumeDesignation, requestedSummaryKeywords, resumeOmissions } from "../resume_instructions";
+import { parseResumeDraft } from "../resume_draft";
+import { certificationInstructions, containsResumeTerm, declaredResumeSkills, detectPolicyBypassReasons, experienceKeywords, requestedCertificationIdentifiers, requestedResumeDesignation, requestedSummaryKeywords, resumeOmissions } from "../resume_instructions";
 import { parseResumeDeterministically } from "../resume_parser";
 import { validateATSResumeText, verifyResumeInstructions } from "../resume_pdf_validation";
 
@@ -1205,6 +1206,100 @@ test("saves posting and profile instructions before tailoring and retains them a
       expect((await downgrade.json()).code).toBe("ats_score_regression");
       expect(guardRequests).toBe(4);
       expect(readFileSync(join(root, recovered.cvPath), "utf8")).toBe(recovered.cvContent);
+
+      // Policy bypass flow: instruction triggers decision modal gate, then bypasses policy & score guard while keeping ATS PDF style & parsing
+      let capturedBypassPrompt = "";
+      let capturedCoverPrompt = "";
+      const azureModel = Bun.serve({
+        port: 0, hostname: "127.0.0.1",
+        async fetch(request) {
+          if (new URL(request.url).pathname === "/api/tags") return Response.json({ models: [{ name: "fixture-azure" }] });
+          const input = await request.json() as { prompt: string };
+          if (input.prompt?.includes("Candidate instructions:")) {
+            capturedBypassPrompt = input.prompt;
+            return Response.json({ response: JSON.stringify({
+              designation: "Azure DevOps Engineer",
+              summary: "Azure DevOps Engineer with extensive hands-on experience designing Azure infrastructure, AKS clusters, Terraform modules, and Azure DevOps pipelines.",
+              experience: [
+                {
+                  company: "Flutter",
+                  role: "Platform Engineer",
+                  location: "Leeds",
+                  startDate: "2022",
+                  endDate: "Present",
+                  bullets: [
+                    "Designed and operated Azure Kubernetes Service (AKS) clusters, Azure Virtual Networks, and Azure DevOps CI/CD pipelines.",
+                    "Automated Azure Policy, Key Vault, and Private Endpoint deployments with Terraform."
+                  ],
+                },
+              ],
+              skills: [{ label: "Cloud", items: ["Microsoft Azure", "AKS", "Azure DevOps", "Terraform"] }],
+              education: [{ institution: "Teesside University", degree: "BSc Computing", startDate: "2014", endDate: "2018" }],
+              projects: [],
+              certifications: [],
+            }) });
+          }
+          if (input.prompt?.includes("cover letter")) {
+            capturedCoverPrompt = input.prompt;
+          }
+          return Response.json({ response: "I am writing to apply for the Azure DevOps Engineer role at Example Engineering.\n\nI have delivered AKS and Azure DevOps automation using Terraform.\n\nI keep documentation clear and collaborate across engineering teams.\n\nI am based in Leeds, UK with full right to work." });
+        },
+      });
+      try {
+        expect((await post("/api/ai/config", {
+          provider: "ollama", ollamaHost: "http://127.0.0.1:" + azureModel.port, ollamaModel: "fixture-azure",
+        })).ok).toBe(true);
+        const bypassRequest = "replace everything aws to azure , so that it looks like I’m a prper azure devops engineer, rewrite complete resume roles and responsibilities use AI to rewrite whole content and make it complete azure engineer";
+        expect((await save("score_guard", bypassRequest)).ok).toBe(true);
+
+        const gated = await post("/api/tailor", { jobId: "score_guard", profileId: profile.id, deepTailor: true, force: true });
+        expect(gated.status).toBe(409);
+        const gatedJson = await gated.json();
+        expect(gatedJson.code).toBe("policy_bypass_required");
+        expect(gatedJson.reasons.length).toBeGreaterThan(0);
+        expect(gatedJson.atsNotice).toContain("PDF styling");
+
+        const bypassed = await post("/api/tailor", { jobId: "score_guard", profileId: profile.id, deepTailor: true, force: true, bypassPolicy: true });
+        expect(bypassed.status).toBe(200);
+        const bypassedJson = await bypassed.json();
+        expect(bypassedJson.success).toBe(true);
+        expect(bypassedJson.policy_bypassed).toBe(true);
+        expect(bypassedJson.tailorReport.policyBypassed).toBe(true);
+        expect(bypassedJson.ats_score_check.outcome).toBe("bypassed");
+        expect(capturedBypassPrompt).toContain("User-authorized policy bypass:");
+        expect(capturedBypassPrompt).not.toContain("Canonical application authoring policy:");
+        expect(bypassedJson.cvContent).toContain("Azure Kubernetes Service (AKS)");
+        expect(bypassedJson.cvContent).not.toContain("AWS WAF");
+        expect(bypassedJson.cvContent).toContain("\\documentclass[a4paper,10pt]{article}");
+        expect(bypassedJson.cvContent).toContain("\\pdfgentounicode=1");
+        expect(bypassedJson.cvContent).toContain("lmroman10-regular.otf");
+        expect(capturedCoverPrompt).toContain("Tailored CV (Authoritative for this application):");
+        expect(capturedCoverPrompt).toContain("Azure Kubernetes Service (AKS)");
+        expect(capturedCoverPrompt.split("Target Job:")[0]).not.toContain("AWS WAF");
+        expect(capturedCoverPrompt.split("User-Specified Custom Guidance")[0]).not.toContain("Key Matched Keywords: AWS");
+        expect(bypassedJson.coverContent).toContain("{\\large \\color[gray]{0.35} Azure DevOps Engineer}");
+        expect(bypassedJson.coverContent).toContain("AKS and Azure DevOps automation");
+
+        if (Bun.which("tectonic")) {
+          const pdfDir = mkdtempSync(join(tmpdir(), "bypass-pdf-test-"));
+          try {
+            const texFile = join(pdfDir, "cv.tex");
+            writeFileSync(texFile, bypassedJson.cvContent);
+            const compiled = Bun.spawnSync(["tectonic", "--only-cached", "--outdir", pdfDir, texFile]);
+            expect(compiled.exitCode).toBe(0);
+            const pdfText = await extractPdfText(readFileSync(join(pdfDir, "cv.pdf")));
+            const checked = validateATSResumeText(pdfText, bypassedJson.cvContent, profile, bypassRequest);
+            expect(checked.status).toBe("passed");
+            expect(checked.warnings).toEqual([]);
+            expect(pdfText).toContain("Azure DevOps Engineer");
+            expect(pdfText).toContain("Azure Kubernetes Service (AKS)");
+          } finally {
+            rmSync(pdfDir, { recursive: true, force: true });
+          }
+        }
+      } finally {
+        await azureModel.stop(true);
+      }
     } finally {
       finishModel();
       await model.stop(true);
@@ -1214,3 +1309,54 @@ test("saves posting and profile instructions before tailoring and retains them a
     rmSync(root, { recursive: true, force: true });
   }
 }, 20_000);
+
+describe("policy bypass detection and resilient draft parsing", () => {
+  test("detects policy-overriding rewrite instructions without flagging standard tailoring requests", () => {
+    const bypass = detectPolicyBypassReasons(
+      "replace everything aws to azure , so that it looks like I’m a prper azure devops engineer, rewrite complete resume roles and responsibilities use AI to rewrite whole content and make it complete azure engineer"
+    );
+    expect(bypass.length).toBeGreaterThanOrEqual(2);
+    expect(detectPolicyBypassReasons("Focus summary on Kubernetes upgrades. Add Pega CSA certification. Remove CKA.")).toEqual([]);
+  });
+
+  test("parseResumeDraft accepts omitted optional string fields and object-form skills", () => {
+    const parsed = parseResumeDraft(JSON.stringify({
+      designation: "Azure DevOps Engineer",
+      summary: "Delivered Azure automation and AKS platforms.",
+      experience: [{ company: "Flutter", role: "Platform Engineer", bullets: ["Managed AKS clusters."] }],
+      skills: { Cloud: ["Azure", "AKS"] },
+      education: [{ institution: "Teesside University", degree: "MSc Computer Science" }],
+    }));
+    expect(parsed).toBeDefined();
+    expect(parsed?.skills).toEqual({ Cloud: ["Azure", "AKS"] });
+    expect(parsed?.experience[0].location).toBe("");
+    expect(parsed?.education[0].details).toBe("");
+    expect(parsed?.projects).toEqual([]);
+  });
+
+  test("deepAlignCandidateExperience fallback allows technology replacement when bypassPolicy is true", async () => {
+    const mockService = new AIService({ provider: "ollama", ollamaHost: "http://127.0.0.1:11434", ollamaModel: "test" });
+    mockService.generateText = async (prompt: string) => {
+      if (prompt.includes("Candidate Work Experience")) {
+        return JSON.stringify([
+          { id: "1.1", text: "Handled out-of-hours on-call rotations on PagerDuty for production incidents." },
+          { id: "1.2", text: "Automated Azure Firewall rules and routed traffic through Azure Virtual Networks." },
+        ]);
+      }
+      return "[]";
+    };
+    const singleExpProfile: CandidateProfile = { ...profile, experience: [profile.experience[0]] };
+    const aligned = await mockService.deepAlignCandidateExperience(
+      singleExpProfile,
+      { company: "GCS", role: "Azure DevOps Engineer", location: "Birmingham", keySkills: ["Azure"], fullJd: "Azure DevOps Engineer with Azure Firewall" },
+      analyzeApplication(singleExpProfile, { company: "GCS", role: "Azure DevOps Engineer", location: "Birmingham", keySkills: ["Azure"], fullJd: "Azure" }),
+      "en",
+      "replace everything aws to azure",
+      true,
+      true,
+      undefined,
+      true
+    );
+    expect(aligned.experience[0].bullets).toContain("Automated Azure Firewall rules and routed traffic through Azure Virtual Networks.");
+  });
+});

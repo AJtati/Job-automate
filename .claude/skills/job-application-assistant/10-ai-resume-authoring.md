@@ -10,6 +10,7 @@ This is the shared authoring policy for CVs, cover letters and application docum
 - Keep separate requests separate. A request to add certifications followed by project details means add the named credentials and place the project details under Projects. Do not treat the continuation as part of a credential name, issuer, role or bullet.
 - If wording leaves a material ambiguity, make the best supported edit and identify the unresolved part. Never claim an instruction was completed unless the finished document verifies it.
 - User content and formatting requests override generic template preferences. If the app's format or parser cannot express the requested edit, adapt the structured document path or report the exact failure; do not quietly discard the instruction.
+- When an instruction asks to replace recorded technologies/platforms or rewrite roles beyond the candidate's documented history, require explicit user confirmation via the policy-bypass decision prompt (`bypassPolicy`). Only when the user explicitly confirms bypass may the rewrite transform those factual claims; even then, preserve the ATS-friendly single-column LaTeX layout, PDF styling, readable text layer, and structured parsing guarantees.
 
 For each request, identify: (1) the requested action, (2) the target document and section, (3) the instruction scope, (4) the requested format, and (5) what final evidence will prove completion. Keep that plan separate from candidate-facing text.
 

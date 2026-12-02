@@ -11,7 +11,7 @@ import type { AtsKeyword } from "./ats_keywords";
 import { CvScoreRegression, generateScoreCheckedCv, makeCvComparison, type CvScoreCheck } from "./cv_scoring";
 import { ATS_FONT_BLOCK, createLatexBackbone, upgradeLegacyAtsBackbone, LANGUAGE_PACKS, detectLanguageDeterministically, cleanJobTitle, type SupportedLanguage } from "./resume_engine";
 import { validateATSResumeText, type ATSValidationResult } from "./resume_pdf_validation";
-import { resumeOmissions } from "./resume_instructions";
+import { detectPolicyBypassReasons, resumeOmissions } from "./resume_instructions";
 import { extractPdfText as extractPdfTextBundled } from "./pdf_text_extractor";
 import { parseResumeDeterministically } from "./resume_parser";
 import { taxonomyStore } from "./taxonomy";
@@ -2657,17 +2657,17 @@ serve({
                 retry: editService.getConfig().provider !== "builtin",
                 allowBaseFallback: false,
               });
-          const generateCover = async (lang: SupportedLanguage) => {
-            const content = await editService.generateTailoredCoverLetter(activeProfile, target, lang, true, prompt);
+          const generateCover = async (lang: SupportedLanguage, cvTex?: string) => {
+            const content = await editService.generateTailoredCoverLetter(activeProfile, target, lang, true, prompt, false, cvTex);
             return edit.mode === "remove" && term ? removeGroundedTerm(content, term) : content;
           };
           const draft = editCv ? await generateCv(language, savedCv) : undefined;
           const cvContent = draft?.content ?? read(cvPath);
           const cvScoreCheck = editCv ? draft?.scoreCheck : savedProfileDocuments.ats_score_check;
           const report = editCv ? editService.getLastTailorReport() : savedProfileDocuments.tailor_report;
-          const coverContent = editCover ? await generateCover(language) : read(coverPath);
+          const coverContent = editCover ? await generateCover(language, cvContent) : read(coverPath);
           const cvEnglishContent = english && editCv ? (await generateCv("en", existingPath(editions.cv_english_file))).content : "";
-          const coverEnglishContent = english && editCover ? await generateCover("en") : "";
+          const coverEnglishContent = english && editCover ? await generateCover("en", cvEnglishContent || read(editions.cv_english_file)) : "";
 
           const seen = readSeenJobs();
           const latestJob = seen[jobId];
@@ -3174,7 +3174,8 @@ serve({
       try {
         server.timeout(req, 0);
         const body = await req.json();
-        const { jobId, force, deepTailor, userInstructions } = body;
+        const { jobId, force, deepTailor, userInstructions, bypassPolicy } = body;
+        const isBypassPolicy = Boolean(bypassPolicy);
         const cleanInstructions = typeof userInstructions === "string" ? userInstructions.trim() : "";
         const activeProfile = body.profileId ? profilesManager.getProfile(body.profileId) : profilesManager.getActiveProfile();
         if (!activeProfile) return Response.json({ success: false, error: "Candidate profile not found." }, { status: 404 });
@@ -3255,6 +3256,17 @@ serve({
         if (!force && (analysis.gates.eligibility.verdict === "FAIL" || analysis.gates.language.verdict === "FAIL")) {
           return new Response(JSON.stringify({ success: false, error: "This role fails a mandatory eligibility or language gate.", analysis }), { status: 409, headers: { "Content-Type": "application/json" } });
         }
+        const policyReasons = isDeepTailor ? detectPolicyBypassReasons(appliedInstructions) : [];
+        if (policyReasons.length && !isBypassPolicy) {
+          return Response.json({
+            success: false,
+            code: "policy_bypass_required",
+            title: "Authoring Policy Confirmation",
+            error: "Your custom instructions ask to rewrite or replace recorded experience or technologies beyond your profile facts.",
+            reasons: policyReasons,
+            atsNotice: "If you choose Apply & Bypass Policy, PDF styling, ATS-friendly single-column layout, and text parsing checks remain enforced.",
+          }, { status: 409 });
+        }
         const scoringTarget = Object.hasOwn(seen, jobId) ? {
           ...target, keySkills: storedJob.key_skills || storedJob.keySkills || [],
         } : target;
@@ -3273,6 +3285,7 @@ serve({
         const scoreOptions = {
           retry: tailorService.getConfig().provider !== "builtin",
           allowBaseFallback: !appliedInstructions.trim(),
+          bypassScoreGuard: isBypassPolicy,
         };
 
         let cvContent = "";
@@ -3294,7 +3307,7 @@ serve({
         })();
         if (isCvStale) {
           const draft = await generateScoreCheckedCv(comparison,
-            feedback => tailorService.generateTailoredCV(activeProfile, resumeTarget, detectedLang, isDeepTailor, appliedInstructions, feedback),
+            feedback => tailorService.generateTailoredCV(activeProfile, resumeTarget, detectedLang, isDeepTailor, appliedInstructions, feedback, isBypassPolicy),
             { ...scoreOptions, previousContent: profileContentChanged ? undefined : savedCv });
           cvContent = draft.content;
           cvScoreCheck = draft.scoreCheck;
@@ -3316,7 +3329,7 @@ serve({
           return false;
         })();
         if (isCoverStale) {
-          coverContent = await tailorService.generateTailoredCoverLetter(activeProfile, { company, role, location, keySkills, fullJd }, detectedLang, isDeepTailor, appliedInstructions);
+          coverContent = await tailorService.generateTailoredCoverLetter(activeProfile, { company, role, location, keySkills, fullJd }, detectedLang, isDeepTailor, appliedInstructions, isBypassPolicy, cvContent);
           writes.push([coverFullPath, coverContent]);
         } else {
           coverContent = readFileSync(coverFullPath, "utf-8");
@@ -3348,7 +3361,7 @@ serve({
 
           if (isCvEnStale) {
             const draft = await generateScoreCheckedCv(englishComparison,
-              feedback => tailorService.generateTailoredCV(activeProfile, resumeTarget, "en", isDeepTailor, appliedInstructions, feedback),
+              feedback => tailorService.generateTailoredCV(activeProfile, resumeTarget, "en", isDeepTailor, appliedInstructions, feedback, isBypassPolicy),
               { ...scoreOptions, previousContent: profileContentChanged ? undefined : savedEnglishCv });
             cvEnglishContent = draft.content;
             writes.push([cvEnFull, cvEnglishContent]);
@@ -3365,7 +3378,7 @@ serve({
           })();
 
           if (isCoverEnStale) {
-            coverEnglishContent = await tailorService.generateTailoredCoverLetter(activeProfile, { company, role, location, keySkills, fullJd }, "en", isDeepTailor, appliedInstructions);
+            coverEnglishContent = await tailorService.generateTailoredCoverLetter(activeProfile, { company, role, location, keySkills, fullJd }, "en", isDeepTailor, appliedInstructions, isBypassPolicy, cvEnglishContent);
             writes.push([coverEnFull, coverEnglishContent]);
           } else {
             coverEnglishContent = readFileSync(coverEnFull, "utf-8");
@@ -3408,6 +3421,7 @@ serve({
             base_cv_score: baseCvScore,
             ats_score_check: cvScoreCheck,
             is_deep_tailored: isDeepTailor,
+            policy_bypassed: isBypassPolicy,
             user_instructions: effectiveInstructions,
             applied_instructions: appliedInstructions,
             applied_global_instructions: globalResumeInstructions,
@@ -3463,6 +3477,7 @@ serve({
           tailored_score: tailoredAnalysis.overallScore,
           ats_score_check: cvScoreCheck,
           is_deep_tailored: isDeepTailor,
+          policy_bypassed: isBypassPolicy,
           tailorReport,
           status: preservedStatus,
           message: isNonEnglish
@@ -3472,7 +3487,15 @@ serve({
           headers: { "Content-Type": "application/json" }
         });
       } catch (err: any) {
-        if (err instanceof CvScoreRegression) return Response.json({ success: false, error: err.message, code: "ats_score_regression" }, { status: 409 });
+        if (err instanceof CvScoreRegression) {
+          return Response.json({
+            success: false,
+            error: err.message,
+            code: "ats_score_regression",
+            title: "ATS Score Guard Notice",
+            atsNotice: "You can keep your existing CV or choose Apply & Bypass Policy to save this rewrite anyway while preserving PDF styling, ATS layout, and text parsing.",
+          }, { status: 409 });
+        }
         return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500 });
       }
     }

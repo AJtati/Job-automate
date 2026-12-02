@@ -227,4 +227,104 @@ describe("PDF editions and export feedback", () => {
     expect(toasts.at(-1)).toContain("PDF compilation failed");
     expect(toasts.at(-1)).toContain("Could not save the LaTeX source to Downloads");
   });
+
+  test("cover letter download exports as candidatename_coverletter.pdf and prompts before overwriting", async () => {
+    const { browser, calls, toasts, selectedJob } = pdfBrowser({ confirm: true, copy: [response({ success: false }, 409)] });
+    await runInContext('downloadPDF("cover")', browser);
+    expect(new URL(calls[0].url, "http://localhost").searchParams.get("path")).toBe(selectedJob.cover_file);
+    expect(calls[1].body).toMatchObject({
+      filename: "alex_example_alex_example_engineering_platform_engineer_0123456789ab_COVER.pdf", kind: "cover",
+    });
+    expect(calls.filter(call => call.url === "/api/save-to-downloads").map(call => call.body)).toEqual([
+      { path: `cv/${calls[1].body?.filename}`, filename: "alex_example_coverletter.pdf", open: false, overwrite: false },
+      { path: `cv/${calls[1].body?.filename}`, filename: "alex_example_coverletter.pdf", open: false, overwrite: true },
+    ]);
+    expect(toasts.at(-1)).toContain("PDF saved to Downloads as alex_example_coverletter.pdf.");
+  });
+});
+
+describe("policy bypass decision popup in tailorCurrentJob", () => {
+  test("opens policy decision modal on policy_bypass_required or ats_score_regression and sends bypassPolicy on Apply", async () => {
+    const job = { ...posting("gcs"), cv_file: "cv/alex/gcs.tex", title: "Senior Azure DevOps Engineer", company: "GCS" };
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const decisions: Array<Record<string, unknown>> = [];
+    let renderedCvCount = 0;
+    let selectedTabCalls = 0;
+    const responses = [
+      response({
+        success: false,
+        code: "policy_bypass_required",
+        title: "Authoring Policy Confirmation",
+        error: "Your instructions ask to replace AWS with Azure.",
+        reasons: ["Requests replacing recorded platforms."],
+        atsNotice: "PDF styling and ATS parsing remain enforced.",
+      }, 409),
+      response({
+        success: false,
+        code: "ats_score_regression",
+        title: "ATS Score Guard Notice",
+        error: "Scored 78% vs 82%.",
+        atsNotice: "Apply anyway to keep ATS styling.",
+      }, 409),
+      response({
+        success: true,
+        cvPath: "cv/alex/gcs.tex",
+        coverPath: "cover/alex/gcs.tex",
+        tailored_score: 80,
+        base_cv_score: 43,
+        is_deep_tailored: true,
+        policy_bypassed: true,
+        tailorReport: { isAiSuccess: true, deepTailored: true, policyBypassed: true, engineNotice: "AI rewrite" },
+      }, 200),
+    ];
+    const browser = createContext({
+      activeProfile: profile,
+      selectedJob: job,
+      allJobs: [job],
+      profileJobsCache: { [profile.id]: [job] },
+      currentTab: "tab-overview",
+      isTailoringActive: false,
+      tailoringStartedAt: 0,
+      tailoringTarget: null,
+      activeTailoredData: null,
+      btnTailor: { disabled: false },
+      studioContent: { innerHTML: "" },
+      document: {
+        getElementById: () => null,
+        querySelectorAll: () => [],
+      },
+      window: {
+        openPolicyDecisionModal: (d: Record<string, unknown>) => decisions.push(d),
+      },
+      escapeHtml: (v: string) => v,
+      tailoringForSelection: () => false,
+      clearTailoringStepTimers() {},
+      renderTailoringProgressCard() {},
+      updateTailorBtnLabel() {},
+      renderJobs() {},
+      selectJob() { selectedTabCalls++; },
+      async renderCVTab() { renderedCvCount++; },
+      showToast() {},
+      console,
+      async fetch(url: string, options: RequestInit) {
+        calls.push({ url, body: JSON.parse(String(options.body)) });
+        return responses.shift()!;
+      },
+    });
+    runInContext(uiFunctions("async function tailorCurrentJob(", "async function downloadPDF("), browser);
+
+    await runInContext("tailorCurrentJob(true, true)", browser);
+    expect(calls[0].body.bypassPolicy).toBe(false);
+    expect(renderedCvCount).toBe(1);
+    expect(decisions[0]).toMatchObject({ code: "policy_bypass_required", jobId: "gcs", isDeepTailor: true });
+
+    await runInContext("tailorCurrentJob(true, true)", browser);
+    expect(renderedCvCount).toBe(2);
+    expect(decisions[1]).toMatchObject({ code: "ats_score_regression", jobId: "gcs" });
+
+    await runInContext("tailorCurrentJob(true, true, true)", browser);
+    expect(calls[2].body.bypassPolicy).toBe(true);
+    expect(selectedTabCalls).toBe(1);
+    expect(job).toMatchObject({ is_deep_tailored: true });
+  });
 });

@@ -612,6 +612,53 @@ function setupEventListeners() {
   btnSaveCustomInstructions?.addEventListener("click", () => saveInstructions(false));
   btnSaveAndTailorInstructions?.addEventListener("click", () => saveInstructions(true));
 
+  // Policy Bypass Decision Modal
+  const policyDecisionModal = document.getElementById("policyDecisionModal");
+  const btnClosePolicyDecisionModal = document.getElementById("btnClosePolicyDecisionModal");
+  const btnCancelPolicyDecision = document.getElementById("btnCancelPolicyDecision");
+  const btnApplyPolicyDecision = document.getElementById("btnApplyPolicyDecision");
+  const policyDecisionTitle = document.getElementById("policyDecisionTitle");
+  const policyDecisionMessage = document.getElementById("policyDecisionMessage");
+  const policyDecisionReasons = document.getElementById("policyDecisionReasons");
+  const policyDecisionAtsNote = document.getElementById("policyDecisionAtsNote");
+  let pendingPolicyDecision = null;
+
+  window.openPolicyDecisionModal = (decision) => {
+    pendingPolicyDecision = decision;
+    if (policyDecisionTitle) {
+      policyDecisionTitle.textContent = decision?.title || "⚠️ Authoring Policy Confirmation";
+    }
+    if (policyDecisionMessage) {
+      policyDecisionMessage.textContent = decision?.message || "Your instructions require bypassing strict authoring policy.";
+    }
+    if (policyDecisionReasons) {
+      const reasons = Array.isArray(decision?.reasons) ? decision.reasons.filter(Boolean) : [];
+      policyDecisionReasons.innerHTML = reasons.map(r => `<li>${escapeHtml(r)}</li>`).join("");
+      policyDecisionReasons.style.display = reasons.length ? "block" : "none";
+    }
+    if (policyDecisionAtsNote) {
+      policyDecisionAtsNote.textContent = decision?.atsNotice || "PDF styling, ATS-friendly single-column layout, and text parsing checks remain enforced.";
+    }
+    if (policyDecisionModal) policyDecisionModal.style.display = "flex";
+  };
+
+  const closePolicyDecisionModal = (cancelled = false) => {
+    pendingPolicyDecision = null;
+    if (policyDecisionModal) policyDecisionModal.style.display = "none";
+    if (cancelled) showToast("Kept existing CV with strict authoring policy.");
+  };
+
+  btnClosePolicyDecisionModal?.addEventListener("click", () => closePolicyDecisionModal(true));
+  btnCancelPolicyDecision?.addEventListener("click", () => closePolicyDecisionModal(true));
+  btnApplyPolicyDecision?.addEventListener("click", () => {
+    const decision = pendingPolicyDecision;
+    closePolicyDecisionModal(false);
+    if (!decision) return;
+    if (selectedJob?.id === decision.jobId && activeProfile?.id === decision.profileId && !isTailoringActive) {
+      tailorCurrentJob(true, Boolean(decision.isDeepTailor), true);
+    }
+  });
+
   btnSubmitImportJob?.addEventListener("click", async () => {
     const urlToImport = importJobUrlInput?.value.trim();
     if (!urlToImport || !urlToImport.startsWith("http")) {
@@ -5142,6 +5189,11 @@ function renderDetailsTab() {
                       Deep Tailoring
                     </span>
                   ` : ''}
+                  ${r.policyBypassed ? `
+                    <span class="meta-pill" style="font-size: 11px; padding: 3px 8px; background: rgba(245, 158, 11, 0.15); border-color: rgba(245, 158, 11, 0.35); color: #fbbf24;">
+                      Policy Bypassed
+                    </span>
+                  ` : ''}
                   ${r.skillsAdded && r.skillsAdded.length ? `
                     <span style="font-size: 11.5px; color: #94a3b8;">
                       Skills integrated: <b style="color: #34d399;">${r.skillsAdded.map(s => escapeHtml(s)).join(', ')}</b>
@@ -6042,7 +6094,7 @@ function renderTailoringProgressCard() {
   });
 }
 
-async function tailorCurrentJob(force = true, isDeepTailor = false) {
+async function tailorCurrentJob(force = true, isDeepTailor = false, bypassPolicy = false) {
   if (!selectedJob || isTailoringActive) return;
 
   const job = selectedJob;
@@ -6095,7 +6147,8 @@ async function tailorCurrentJob(force = true, isDeepTailor = false) {
         fullJd: job.full_jd || job.summary || "",
         keySkills: job.key_skills || [],
         force: Boolean(force),
-        deepTailor: isDeepTailor
+        deepTailor: isDeepTailor,
+        bypassPolicy: Boolean(bypassPolicy)
       })
     });
 
@@ -6154,19 +6207,47 @@ async function tailorCurrentJob(force = true, isDeepTailor = false) {
     } else {
       clearTailoringStepTimers();
       isTailoringActive = false;
-      showToast(data.error || "Failed to tailor application");
-      if (sameSelection() && data.code === "ats_score_regression" && job.cv_file) {
-        await renderCVTab();
-      } else if (sameSelection()) studioContent.innerHTML = `
-        <div class="tailoring-loader-card" style="border-color: rgba(239, 68, 68, 0.45);">
-          <div class="tailoring-pulse-icon" style="background: rgba(239, 68, 68, 0.15); border-color: rgba(239, 68, 68, 0.4); color: #ef4444;">⚠️</div>
-          <div class="tailoring-loader-title">Tailoring Could Not Complete</div>
-          <div class="tailoring-loader-subtitle">${escapeHtml(data.error || "An error occurred while generating the resume.")}</div>
-          <button class="btn-primary btn-action" onclick="tailorCurrentJob(true, ${isDeepTailor})" style="margin-top: 14px;">
-            <span>↺ Retry Tailoring</span>
-          </button>
-        </div>
-      `;
+      const needsDecisionPopup = !bypassPolicy && (data.code === "policy_bypass_required" || data.code === "ats_score_regression");
+      if (needsDecisionPopup && sameSelection() && typeof window.openPolicyDecisionModal === "function") {
+        if (job.cv_file) {
+          await renderCVTab();
+        } else {
+          studioContent.innerHTML = `
+            <div class="tailoring-loader-card">
+              <div class="tailoring-pulse-icon">⚠️</div>
+              <div class="tailoring-loader-title">Confirmation Required</div>
+              <div class="tailoring-loader-subtitle">${escapeHtml(data.error || "Please confirm whether to bypass the authoring policy.")}</div>
+              <button class="btn-primary btn-action" onclick="tailorCurrentJob(true, ${isDeepTailor}, true)" style="margin-top: 14px;">
+                <span>Apply &amp; Bypass Policy</span>
+              </button>
+            </div>
+          `;
+        }
+        window.openPolicyDecisionModal({
+          jobId: job.id,
+          profileId,
+          isDeepTailor,
+          code: data.code,
+          title: data.title,
+          message: data.error,
+          reasons: data.reasons,
+          atsNotice: data.atsNotice,
+        });
+      } else {
+        showToast(data.error || "Failed to tailor application");
+        if (sameSelection() && data.code === "ats_score_regression" && job.cv_file) {
+          await renderCVTab();
+        } else if (sameSelection()) studioContent.innerHTML = `
+          <div class="tailoring-loader-card" style="border-color: rgba(239, 68, 68, 0.45);">
+            <div class="tailoring-pulse-icon" style="background: rgba(239, 68, 68, 0.15); border-color: rgba(239, 68, 68, 0.4); color: #ef4444;">⚠️</div>
+            <div class="tailoring-loader-title">Tailoring Could Not Complete</div>
+            <div class="tailoring-loader-subtitle">${escapeHtml(data.error || "An error occurred while generating the resume.")}</div>
+            <button class="btn-primary btn-action" onclick="tailorCurrentJob(true, ${isDeepTailor})" style="margin-top: 14px;">
+              <span>↺ Retry Tailoring</span>
+            </button>
+          </div>
+        `;
+      }
     }
   } catch (err) {
     console.error(err);
@@ -6198,7 +6279,9 @@ async function tailorCurrentJob(force = true, isDeepTailor = false) {
 async function downloadPDF(type, saveToDownloads = true) {
   if (!selectedJob) return;
   const filename = currentPdfFilename(type);
-  const shortCvName = `${safePdfPart(activeProfile?.name, "candidate")}_CV.pdf`;
+  const shortExportName = type === "cover"
+    ? `${safePdfPart(activeProfile?.name, "candidate")}_coverletter.pdf`
+    : `${safePdfPart(activeProfile?.name, "candidate")}_CV.pdf`;
   const profileId = activeProfile?.id;
   const jobId = selectedJob.id;
   const { path: docPath } = applicationDocument(type);
@@ -6242,7 +6325,7 @@ async function downloadPDF(type, saveToDownloads = true) {
         return;
       }
 
-      const sourceName = (type === "cv" ? shortCvName : filename).replace(/\.pdf$/i, ".tex");
+      const sourceName = shortExportName.replace(/\.pdf$/i, ".tex");
       try {
         const sourceRes = await fetch("/api/save-to-downloads", {
           method: "POST",
@@ -6273,14 +6356,14 @@ async function downloadPDF(type, saveToDownloads = true) {
 
     let exportedFilename = "";
     if (saveToDownloads) {
-      const exportName = type === "cv" ? shortCvName : result.filename;
+      const exportName = shortExportName;
       const save = overwrite => fetch("/api/save-to-downloads", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ path: result.repoPath, filename: exportName, open: false, overwrite })
       });
       try {
-        let saveRes = await save(type !== "cv");
+        let saveRes = await save(false);
         if (saveRes.status === 409) {
           if (!window.confirm(`Replace ${exportName} in Downloads?`)) {
             showToast("Download cancelled. The existing file was kept.");

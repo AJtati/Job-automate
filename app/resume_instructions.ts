@@ -413,3 +413,38 @@ export function emphasizeRecordedWork(experience: WorkExperience[], keywords: st
     return bullet;
   }) }));
 }
+
+const POLICY_BYPASS_RULES: ReadonlyArray<{ pattern: RegExp; reason: string }> = [
+  {
+    pattern: /\b(?:replace|swap|convert|change|switch)\b[^.\r\n;]{0,80}\b(?:everything|all|aws|azure|gcp|cloud|stack|tech(?:nolog(?:y|ies))?|skills?|experience|roles?|responsibilities)\b[^.\r\n;]{0,60}\b(?:to|with|into|for)\b/i,
+    reason: "Requests replacing recorded platforms, technologies, or work history with another stack.",
+  },
+  {
+    pattern: /\brewrite\b[^.\r\n;]{0,40}\b(?:complete|entire|whole|all)\b[^.\r\n;]{0,50}\b(?:resume|cv|content|experience|roles?|responsibilities|work\s+history)\b/i,
+    reason: "Requests rewriting complete work history, roles, or CV content beyond source-fact tailoring.",
+  },
+  {
+    pattern: /\b(?:make\s+(?:it|me)\s+(?:look\s+like|a\s+complete|complete)|so\s+that\s+it\s+looks\s+like\s+i['’]?m)\b/i,
+    reason: "Requests reframing the CV to present a different role or technology profile.",
+  },
+  {
+    pattern: /\b(?:bypass|ignore|override|skip)\b[^.\r\n;]{0,40}\b(?:policy|rules?|grounding|restrictions?|guard)\b|\b(?:pretend|fabricate|invent|make\s+up)\b[^.\r\n;]{0,40}\b(?:experience|skills?|projects?|roles?)\b/i,
+    reason: "Explicitly requests overriding authoring policy or adding unrecorded experience.",
+  },
+];
+
+/**
+ * Returns human-readable reasons when custom tailoring instructions ask to
+ * override strict source-fact grounding and require explicit user confirmation.
+ */
+export function detectPolicyBypassReasons(instructions = ""): string[] {
+  const text = instructions.trim();
+  if (!text) return [];
+  const reasons: string[] = [];
+  for (const rule of POLICY_BYPASS_RULES) {
+    if (rule.pattern.test(text) && !reasons.includes(rule.reason)) {
+      reasons.push(rule.reason);
+    }
+  }
+  return reasons;
+}

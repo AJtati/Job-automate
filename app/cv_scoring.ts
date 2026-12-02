@@ -27,7 +27,7 @@ export function makeCvComparison(profile: CandidateProfile, job: JobInput, langu
 }
 
 type CvComparison = ReturnType<typeof makeCvComparison>;
-export type CvScoreCheck = { outcome: "recovered" | "kept_base"; initialScore: number; retryScore?: number };
+export type CvScoreCheck = { outcome: "recovered" | "kept_base" | "bypassed"; initialScore: number; retryScore?: number };
 
 export class CvScoreRegression extends Error {}
 
@@ -47,7 +47,7 @@ function describeLoss(reference: ApplicationAnalysis, draft: ApplicationAnalysis
 export async function generateScoreCheckedCv(
   comparison: CvComparison,
   generate: (feedback?: string) => Promise<string>,
-  options: { previousContent?: string; retry: boolean; allowBaseFallback: boolean },
+  options: { previousContent?: string; retry: boolean; allowBaseFallback: boolean; bypassScoreGuard?: boolean },
 ): Promise<{ content: string; analysis: ApplicationAnalysis; scoreCheck?: CvScoreCheck }> {
   const { base, score } = comparison;
   const previous = options.previousContent ? score(options.previousContent) : undefined;
@@ -57,6 +57,9 @@ export async function generateScoreCheckedCv(
   const firstContent = await generate();
   const first = score(firstContent);
   if (first.overallScore >= reference.overallScore) return { content: firstContent, analysis: first };
+  if (options.bypassScoreGuard) {
+    return { content: firstContent, analysis: first, scoreCheck: { outcome: "bypassed", initialScore: first.overallScore } };
+  }
 
   let best = first;
   let retryScore: number | undefined;

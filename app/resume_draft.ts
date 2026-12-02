@@ -6,6 +6,7 @@ export type ResumeDraft = DraftSections & { designation: string; summary: string
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const isText = (value: unknown): value is string => typeof value === "string";
+const isOptionalText = (value: unknown): value is string => value === undefined || value === null || typeof value === "string";
 const isTextList = (value: unknown): value is string[] => Array.isArray(value) && value.every(isText);
 
 function parseRows<T extends object>(value: unknown, fields: { [K in keyof T]-?: (value: unknown) => value is T[K] }): T[] | undefined {
@@ -16,7 +17,7 @@ function parseRows<T extends object>(value: unknown, fields: { [K in keyof T]-?:
     const row: Record<string, unknown> = {};
     for (const [key, accepts] of Object.entries<(value: unknown) => boolean>(fields)) {
       if (!accepts(item[key])) return undefined;
-      row[key] = typeof item[key] === "string" ? item[key].trim() : item[key];
+      row[key] = typeof item[key] === "string" ? item[key].trim() : (item[key] ?? "");
     }
     rows.push(row as T);
   }
@@ -37,18 +38,22 @@ export function parseResumeDraft(response: string): ResumeDraft | undefined {
   if (!isRecord(draft) || !isText(draft.designation) ||
     !(isText(draft.summary) || isTextList(draft.summary))) return undefined;
   const experience = parseRows<CandidateProfile["experience"][number]>(draft.experience, {
-    company: isText, role: isText, location: isText, startDate: isText, endDate: isText, bullets: isTextList,
+    company: isText, role: isText, location: isOptionalText, startDate: isOptionalText, endDate: isOptionalText, bullets: isTextList,
   });
-  const projects = parseRows<NonNullable<CandidateProfile["projects"]>[number]>(draft.projects, {
-    name: isText, tools: isText, category: isText, bullets: isTextList,
+  const projects = draft.projects === undefined ? [] : parseRows<NonNullable<CandidateProfile["projects"]>[number]>(draft.projects, {
+    name: isText, tools: isOptionalText, category: isOptionalText, bullets: isTextList,
   });
-  const education = parseRows<CandidateProfile["education"][number]>(draft.education, {
-    degree: isText, institution: isText, startDate: isText, endDate: isText, location: isText, details: isText,
+  const education = draft.education === undefined ? [] : parseRows<CandidateProfile["education"][number]>(draft.education, {
+    degree: isText, institution: isText, startDate: isOptionalText, endDate: isOptionalText, location: isOptionalText, details: isOptionalText,
   });
-  const certifications = parseRows<CandidateProfile["certifications"][number]>(draft.certifications, {
-    name: isText, issuer: isText, year: isText,
+  const certifications = draft.certifications === undefined ? [] : parseRows<CandidateProfile["certifications"][number]>(draft.certifications, {
+    name: isText, issuer: isOptionalText, year: isOptionalText,
   });
-  const skillGroups = parseRows<{ label: string; items: string[] }>(draft.skills, { label: isText, items: isTextList });
+  const skillGroups = Array.isArray(draft.skills)
+    ? parseRows<{ label: string; items: string[] }>(draft.skills, { label: isText, items: isTextList })
+    : isRecord(draft.skills) && Object.values(draft.skills).every(isTextList)
+      ? Object.entries(draft.skills).map(([label, items]) => ({ label, items }))
+      : undefined;
   if (!experience || !projects || !education || !certifications || !skillGroups) return undefined;
   const skills = new Map<string, string[]>();
   const seen = new Set<string>();
