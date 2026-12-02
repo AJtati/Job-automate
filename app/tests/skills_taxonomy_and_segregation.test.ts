@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { sanitizeAndCategorizeSkills, alignSkillsForJob, classifySkill, unwrapCompoundSkills } from "../taxonomy";
+import { sanitizeAndCategorizeSkills, alignSkillsForJob, classifySkill, unwrapCompoundSkills, formatTechnologyName } from "../taxonomy";
 import { renderTailoredResume } from "../resume_engine";
 
 describe("Intelligent Skill Taxonomy, Self-Healing, and Segregation", () => {
@@ -22,6 +22,12 @@ describe("Intelligent Skill Taxonomy, Self-Healing, and Segregation", () => {
     // Verify all 8 ATS categories are restored
     expect(sanitized.cloud).toContain("Azure");
     expect(sanitized.cloud).toContain("GCP");
+    expect(sanitized.cloud.join(" ")).toContain("SSM Parameter Store");
+    expect(sanitized.cloud.join(" ")).toContain("Secrets Manager");
+    expect(sanitized.tools?.join(" ")).not.toMatch(/SSM Parameter Store|Secrets Manager/);
+    expect(formatTechnologyName("SSM Parameter Store)")).toBe("SSM Parameter Store");
+    expect(classifySkill("SSM Parameter Store)").category).toBe("cloud");
+    expect(classifySkill("PostgreSQL").category).toBe("databases");
 
     // Containers & GitOps
     expect(sanitized.containers).toContain("Kubernetes");
@@ -61,6 +67,20 @@ describe("Intelligent Skill Taxonomy, Self-Healing, and Segregation", () => {
 
     // Tools & Automation
     expect(sanitized.tools).toContain("VMware");
+  });
+
+  test("places explicitly requested behavioural keywords in the ATS skills section taxonomy", () => {
+    const profile = {
+      name: "Alex Morgan", headline: "Cloud Engineer", skills: { cloud: ["AWS"], professional: ["Collaboration", "Ownership"] },
+      experience: [], education: [], certifications: [],
+    };
+    const latex = renderTailoredResume(profile as any, { company: "Prima", title: "Cloud Engineer" } as any, { matchedKeywords: [] } as any,
+      "Cloud engineer with collaboration and ownership.", "en");
+    const categorized = sanitizeAndCategorizeSkills(["Collaboration", "Ownership"]);
+    expect(categorized.professional).toEqual(["Collaboration", "Ownership"]);
+    expect(classifySkill("Ownership").category).toBe("professional");
+    expect(latex).toContain("Technical Skills");
+    expect(latex).toContain("Professional Skills");
   });
 
   test("alignSkillsForJob intelligently routes employer gap skills to their exact category rather than tools", () => {
@@ -271,6 +291,11 @@ describe("Intelligent Skill Taxonomy, Self-Healing, and Segregation", () => {
       // 2. Continuous learning: teach a novel technical skill on this machine
       store.recordLearnedSkill("Cilium eBPF", "containers", "devops");
       expect(store.getLearnedSkill("cilium ebpf")?.category).toBe("containers");
+      store.recordLearnedSkill("Portfolio Ledger Console", "Financial Platforms", "finance");
+      store.recordLearnedSkill("Portfolio Ledger Console", "Case Management Systems", "healthcare");
+      expect(store.getLearnedSkill("portfolio ledger console", "finance")?.category).toBe("Financial Platforms");
+      expect(store.getLearnedSkill("portfolio ledger console", "healthcare")?.category).toBe("Case Management Systems");
+      expect(store.getLearnedSkill("portfolio ledger console", "devops")).toBeUndefined();
 
       // Verify it persisted to disk in the new PC path
       const onDisk = JSON.parse(readFileSync(tempFilePath, "utf-8"));

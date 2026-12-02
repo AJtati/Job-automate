@@ -1,14 +1,17 @@
 import { serve } from "bun";
-import { readFileSync, writeFileSync, existsSync, mkdtempSync, rmSync, mkdirSync, copyFileSync, cpSync, accessSync, constants } from "fs";
+import { readFileSync, writeFileSync, renameSync, existsSync, mkdtempSync, rmSync, mkdirSync, copyFileSync, cpSync, accessSync, constants } from "fs";
 import { join, resolve, relative, basename, dirname, isAbsolute } from "path";
 import { tmpdir, homedir } from "os";
 import { spawnSync } from "child_process";
 import { createHash } from "crypto";
 import { ProfilesManager, CandidateProfile, type ProfileScheduleConfig } from "./profiles_manager";
 import { AIService } from "./ai_service";
-import { analyzeApplication, analyzeTailoredResume, clearAnalysisCache } from "./application_engine";
-import { createLatexBackbone, upgradeLegacyAtsBackbone, LANGUAGE_PACKS, detectLanguageDeterministically, cleanJobTitle, type SupportedLanguage } from "./resume_engine";
+import { analyzeApplication, clearAnalysisCache, type JobInput } from "./application_engine";
+import type { AtsKeyword } from "./ats_keywords";
+import { CvScoreRegression, generateScoreCheckedCv, makeCvComparison, type CvScoreCheck } from "./cv_scoring";
+import { ATS_FONT_BLOCK, createLatexBackbone, upgradeLegacyAtsBackbone, LANGUAGE_PACKS, detectLanguageDeterministically, cleanJobTitle, type SupportedLanguage } from "./resume_engine";
 import { validateATSResumeText, type ATSValidationResult } from "./resume_pdf_validation";
+import { detectPolicyBypassReasons, resumeOmissions } from "./resume_instructions";
 import { extractPdfText as extractPdfTextBundled } from "./pdf_text_extractor";
 import { parseResumeDeterministically } from "./resume_parser";
 import { taxonomyStore } from "./taxonomy";
@@ -34,6 +37,7 @@ const APP_PROTOCOL_VERSION = "2026-10-27.2";
 const INSTANCE_TOKEN = process.env.AI_JOB_SEARCH_INSTANCE_TOKEN || "development";
 const BUN_EXECUTABLE = process.execPath;
 const SEEN_JOBS_FILE = join(ROOT_DIR, "job_scraper", "seen_jobs.json");
+const JOB_INSTRUCTIONS_FILE = join(ROOT_DIR, "data", "job_instructions.json");
 const TRACKER_FILE = join(ROOT_DIR, "job_search_tracker.csv");
 const LAST_SEARCH_STATUS_FILE = join(ROOT_DIR, "data", "last_search_status.json");
 
@@ -325,11 +329,7 @@ export function isJobRelevantToProfile(item: any, profile: CandidateProfile, id?
     if (belongsToOther) return false;
   }
   if (item.tailored_by_profile && typeof item.tailored_by_profile === "object") {
-    const owners = Object.keys(item.tailored_by_profile);
-    if (owners.length > 0) {
-      if (owners.includes(profile.id)) return true;
-      return false;
-    }
+    if (item.tailored_by_profile[profile.id]) return true;
   }
 
   // If this is an unowned imported job, allow it through for the candidate without automated keyword gates
@@ -501,8 +501,10 @@ function ingestDiscoveredJob(
 
   const dedupKey = getJobDedupKey(job);
   const sameRoleKeys = Object.keys(seen).filter(key => getJobDedupKey(seen[key]) === dedupKey);
-  const activeMatch = sameRoleKeys.find(key => seen[key]?.availability_status !== "expired");
-  let existingKey: string | undefined = activeMatch || (seen[job.id] ? job.id : sameRoleKeys[0]);
+  const incomingUrl = postingUrl(job.url);
+  const activeMatch = sameRoleKeys.find(key => seen[key]?.availability_status !== "expired" &&
+    (!incomingUrl || !seen[key].url || postingUrl(seen[key].url) === incomingUrl));
+  let existingKey: string | undefined = seen[job.id] ? job.id : activeMatch || sameRoleKeys.find(key => seen[key]?.availability_status === "expired");
   let recordId = job.id;
   let relistedFrom: string | undefined;
   const incomingPostedDate = job.postedDate || job.postedAt;
@@ -710,9 +712,11 @@ function readTracker(activeProfile?: CandidateProfile): Record<string, any> {
           const coverFile = cols[11]?.trim() || "";
           const fitRating = cols[8]?.trim() || "92";
           const sourceUrl = cols[12]?.trim() || "";
+          const recordedProfile = cols[9]?.match(/\[(profile_[a-f0-9]{10})\]/)?.[1];
+          if (activeProfile && recordedProfile && recordedProfile !== profileArtifactIdentity(activeProfile)) continue;
 
           // Scope check: do not assign rows containing another candidate's name or CV file
-          if (activeProfile) {
+          if (activeProfile && !recordedProfile) {
             const cvNorm = cvFile.toLowerCase().replace(/[^a-z0-9]/g, "");
             const coverNorm = coverFile.toLowerCase().replace(/[^a-z0-9]/g, "");
             const candidateSlugNorm = candidateId.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -810,6 +814,100 @@ function readSeenJobs(): Record<string, any> {
 
 function saveSeenJobs(data: Record<string, any>) {
   writeFileSync(SEEN_JOBS_FILE, JSON.stringify({ seen: data }, null, 2));
+}
+
+function readJobInstructions(): Record<string, string> {
+  return existsSync(JOB_INSTRUCTIONS_FILE) ? JSON.parse(readFileSync(JOB_INSTRUCTIONS_FILE, "utf-8")) : {};
+}
+
+function instructionKey(profileId: string, jobId: string): string {
+  return JSON.stringify([profileId, jobId]);
+}
+
+type AtsKeywordReview = { key: string; keywords: AtsKeyword[] };
+
+function atsReviewKey(profile: CandidateProfile, target: JobInput): string {
+  return createHash("sha256").update(JSON.stringify([
+    profile.id, profile.profileVersion || 1, target.role.trim(), target.fullJd.trim(), target.keySkills || [],
+  ])).digest("hex");
+}
+
+function currentAtsReview(profile: CandidateProfile, target: JobInput, saved?: AtsKeywordReview): AtsKeywordReview | undefined {
+  return saved?.keywords?.length && saved.key === atsReviewKey(profile, target) ? saved : undefined;
+}
+
+async function getAtsReview(service: AIService, profile: CandidateProfile, target: JobInput, saved?: AtsKeywordReview): Promise<AtsKeywordReview | undefined> {
+  const cached = currentAtsReview(profile, target, saved);
+  if (cached) return cached;
+  const keywords = await service.reviewAtsKeywords(profile, target);
+  return keywords.length ? { key: atsReviewKey(profile, target), keywords } : undefined;
+}
+
+function applicationLanguage(profile: CandidateProfile, description: string): SupportedLanguage {
+  const preferred = profile.preferredLanguage as SupportedLanguage;
+  const source = profile.sourceResume?.text;
+  const isUk = /united kingdom|\buk\b|\bgb\b|england|scotland|wales/i.test(
+    [profile.country, profile.location, profile.postcode].join(" ")
+  );
+  if (preferred === "de" && isUk && source && detectLanguageDeterministically(source, profile.country) === "en") return "en";
+  if (preferred && Object.hasOwn(LANGUAGE_PACKS, preferred)) return preferred;
+  return detectLanguageDeterministically(source || description, profile.country);
+}
+
+function applicationPaths(profile: CandidateProfile, company: string, role: string, jobId: string, language: SupportedLanguage, englishEdition = false) {
+  const cleanCompany = (company || "Company").replace(/[^a-zA-Z0-9]/g, "_").toLowerCase();
+  const roleSlug = (role || "Role").replace(/[^a-zA-Z0-9]/g, "_").toLowerCase();
+  const cleanRole = jobId ? roleSlug + "_" + createHash("sha256").update(jobId).digest("hex").slice(0, 12) : roleSlug;
+  const suffix = englishEdition ? "_en" : language === "en" ? "" : "_" + language;
+  const stem = profileArtifactSlug(profile) + "_" + cleanCompany + "_" + cleanRole + suffix;
+  return { cvPath: "cv/main_" + stem + ".tex", coverPath: "cover_letters/cover_" + stem + ".tex", cleanCompany, cleanRole };
+}
+
+function draftStatus(job: any, profile: CandidateProfile, jobId: string): string {
+  const status = job?.tailored_by_profile?.[profile.id]?.status || profile.tracker?.[jobId]?.status ||
+    ((!job?.profileId || job.profileId === profile.id) ? job?.status : undefined);
+  return status && status !== "new" ? status : "drafted";
+}
+
+function applicationEditions(job: any, profileId: string, cvPath = "", coverPath = "") {
+  const saved = job?.tailored_by_profile?.[profileId] || {};
+  const language: SupportedLanguage = saved.resume_language && Object.hasOwn(LANGUAGE_PACKS, saved.resume_language)
+    ? saved.resume_language
+    : cvPath.match(/_(de|es|fr|it|nl)\.tex$/)?.[1] as SupportedLanguage ||
+      coverPath.match(/_(de|es|fr|it|nl)\.tex$/)?.[1] as SupportedLanguage || "en";
+  const englishPath = (stored: string | undefined, native: string) => {
+    const candidate = stored || native.replace(/_(?:de|es|fr|it|nl)\.tex$/, "_en.tex");
+    return language !== "en" && candidate && candidate !== native && existsSync(join(ROOT_DIR, candidate)) ? candidate : "";
+  };
+  return {
+    resume_language: language,
+    cv_english_file: englishPath(saved.cv_english_file, cvPath),
+    cover_english_file: englishPath(saved.cover_english_file, coverPath),
+  };
+}
+
+function saveJobInstructions(profileId: string, jobId: string, instructions: string) {
+  const saved = readJobInstructions();
+  saved[instructionKey(profileId, jobId)] = instructions;
+  const tempPath = `${JOB_INSTRUCTIONS_FILE}.${process.pid}.tmp.json`;
+  writeFileSync(tempPath, JSON.stringify(saved, null, 2), { mode: 0o600 });
+  renameSync(tempPath, JOB_INSTRUCTIONS_FILE);
+}
+
+function postingUrl(raw = ""): string {
+  if (!raw.trim()) return "";
+  try {
+    const url = new URL(raw);
+    const host = url.hostname.replace(/^(?:www|uk)\./, "");
+    const id = host === "linkedin.com" && url.pathname.match(/\/jobs\/view\/(?:[^/]*-)?(\d+)\/?$/)?.[1];
+    if (id) return `linkedin.com/jobs/view/${id}`;
+    const params = url.searchParams;
+    for (const key of [...params.keys()]) if (/^(?:utm_|trk|trackingId|refId)/i.test(key)) params.delete(key);
+    params.sort();
+    return `${host}${url.pathname.replace(/\/$/, "")}${url.search}`;
+  } catch {
+    return raw.trim();
+  }
 }
 
 async function runCliAsync(cmd: string[], timeoutMs: number = 15000): Promise<{ status: number; stdout: string; stderr: string }> {
@@ -1920,7 +2018,7 @@ schedulerService.start();
 serve({
   port: PORT,
   hostname: "127.0.0.1",
-  async fetch(req) {
+  async fetch(req, server) {
     const url = new URL(req.url);
 
     if (url.pathname === "/api/health" && req.method === "GET") {
@@ -1953,6 +2051,7 @@ serve({
     // API: GET /api/jobs
     if (url.pathname === "/api/jobs" && req.method === "GET") {
       const seen = readSeenJobs();
+      const instructions = readJobInstructions();
       const targetProfileId = url.searchParams.get("profileId");
       const activeProfile = targetProfileId
         ? (profilesManager.getProfile(targetProfileId) || profilesManager.getActiveProfile())
@@ -1962,6 +2061,14 @@ serve({
 
       let seenMutated = repairInvalidExpiryMetadata(seen);
       const seenEntries = Object.entries(seen);
+      const postingUrlsByRole = new Map<string, Set<string>>();
+      for (const [id, item] of seenEntries) {
+        if (item.availability_status === "expired") continue;
+        const key = getJobDedupKey(item);
+        const urls = postingUrlsByRole.get(key) || new Set<string>();
+        urls.add(postingUrl(item.url) || id);
+        postingUrlsByRole.set(key, urls);
+      }
       const jobsList = seenEntries
         .filter(([id, item]: [string, any]) => isJobRelevantToProfile(item, activeProfile, id))
         .map(([id, item]: [string, any], index: number) => {
@@ -1996,14 +2103,15 @@ serve({
           const normRole = (item.title || "").toLowerCase().replace(/[–—]/g, "-").replace(/[^a-z0-9]/g, "");
           const normKey = `norm_${normComp}_${normRole}`;
           const profileTailored = item.tailored_by_profile?.[activeProfile.id];
-          const tracked = item.relisted_from
+          const distinctListing = item.relisted_from || (postingUrlsByRole.get(itemDedupKey)?.size || 0) > 1;
+          const tracked = distinctListing
             ? tracker[id]
             : tracker[id] || (item.url ? tracker[item.url] : undefined) || tracker[itemDedupKey] || tracker[simpleKey] || tracker[normKey];
 
           // Status hierarchy scoped to the active candidate
           const trackedStatus = tracked?.status;
           const itemStatus = profileTailored?.status || ((item.profileId && item.profileId !== activeProfile.id) ? undefined : item.status);
-          const status = getHigherStatus(trackedStatus, itemStatus);
+          const status = profileTailored?.status ?? activeProfile.tracker?.[id]?.status ?? getHigherStatus(trackedStatus, itemStatus);
 
           // Strictly scope candidate files to the active profile to prevent cross-candidate leakage
           const trackedCv = (tracked && tracked.cvFile && isProfileOwnerOfFile(tracked.cvFile, activeProfile, allProfiles)) ? tracked.cvFile : "";
@@ -2031,36 +2139,34 @@ serve({
             }
           }
 
-          const analysis = analyzeApplication(activeProfile, {
+          const target = {
             company: item.company || "",
             role: item.title || "",
             location: item.location || "",
             fullJd,
-            keySkills: item.key_skills || [],
-          });
+            keySkills: item.key_skills || item.keySkills || [],
+          };
+          const review = currentAtsReview(activeProfile, target, profileTailored?.ats_keyword_review);
+          const baselineJob = review ? { ...target, atsKeywords: review.keywords } : target;
+          const analysis = analyzeApplication(activeProfile, baselineJob);
+          const editions = applicationEditions(item, activeProfile.id, cvFile, coverFile);
 
           const baselineScore = analysis.overallScore;
-          let tailoredScore: number | null = (tracked && tracked.fitRating ? parseInt(tracked.fitRating, 10) : null) || profileTailored?.tailored_score || (item.profileId === activeProfile.id ? item.tailored_score : null) || null;
+          let baseCvScore: number | null = null;
+          let tailoredScore: number | null = null;
           let effectiveAnalysis = analysis;
 
           if (cvFile && existsSync(join(ROOT_DIR, cvFile))) {
             try {
               const cvText = readFileSync(join(ROOT_DIR, cvFile), "utf-8");
-              const tailoredAnalysis = analyzeTailoredResume(cvText, {
-                company: item.company || "",
-                role: item.title || "",
-                location: item.location || "",
-                fullJd,
-                keySkills: item.key_skills || [],
-              }, activeProfile, analysis);
+              const comparison = makeCvComparison(activeProfile, baselineJob, editions.resume_language, analysis);
+              const tailoredAnalysis = comparison.score(cvText);
+              baseCvScore = comparison.base.analysis.overallScore;
               tailoredScore = tailoredAnalysis.overallScore;
               effectiveAnalysis = tailoredAnalysis;
             } catch (err) {
               console.warn("Error calculating tailored ATS score for", cvFile, err);
             }
-          } else if (profileTailored?.tailored_score) {
-            tailoredScore = profileTailored.tailored_score;
-            if (profileTailored.analysis) effectiveAnalysis = profileTailored.analysis;
           }
 
           const isImported = Boolean(
@@ -2103,6 +2209,7 @@ serve({
           seen_order: index,
           fit_score: tailoredScore ?? analysis.overallScore,
           baseline_score: baselineScore,
+          base_cv_score: baseCvScore,
           tailored_score: tailoredScore,
           fit_verdict: effectiveAnalysis.verdict,
           analysis: effectiveAnalysis,
@@ -2133,9 +2240,11 @@ serve({
           ignored: status === "ignored",
           cv_file: cvFile,
           cover_file: coverFile,
-          user_instructions: profileTailored?.user_instructions ?? (item.profileId === activeProfile.id ? item.user_instructions : ""),
+          ...editions,
+          user_instructions: instructions[instructionKey(activeProfile.id, id)] ?? profileTailored?.user_instructions ?? (!item.profileId || item.profileId === activeProfile.id ? item.user_instructions || "" : ""),
           is_deep_tailored: profileTailored?.is_deep_tailored ?? (item.profileId === activeProfile.id ? item.is_deep_tailored : undefined),
           tailor_report: profileTailored?.tailor_report ?? (item.profileId === activeProfile.id ? item.tailor_report : undefined),
+          ats_score_check: profileTailored?.ats_score_check,
           portal: item.portal || (isImported ? "external-url" : "linkedin-search"),
           is_imported: isImported,
           imported: isImported,
@@ -2145,12 +2254,10 @@ serve({
         };
       });
 
-      // Deduplicate jobsList across keys by canonical job ID / URL / company+title
+      // Keep different posting URLs separate even when the company and title match.
       const uniqueJobsMap = new Map<string, any>();
       for (const job of jobsList) {
-        const dedupKey = job.availability_status === "expired"
-          ? `expired_${job.id}`
-          : getJobDedupKey(job);
+        const dedupKey = job.availability_status === "expired" ? `expired_${job.id}` : (postingUrl(job.url) || job.id);
         const existing = uniqueJobsMap.get(dedupKey);
         if (!existing) {
           uniqueJobsMap.set(dedupKey, job);
@@ -2158,6 +2265,7 @@ serve({
           // Never downgrade status: "applied" always wins over "drafted" and "new"
           const mergedStatus = getHigherStatus(existing.status, job.status);
           const mergedCvFile = existing.cv_file || job.cv_file || "";
+          const cvOwner = existing.cv_file ? existing : job;
           const mergedCoverFile = existing.cover_file || job.cover_file || "";
           const mergedFullJd = (existing.full_jd && existing.full_jd.length >= (job.full_jd || "").length) ? existing.full_jd : (job.full_jd || "");
           const isImported = Boolean(existing.is_imported || job.is_imported || existing.imported || job.imported || existing.id?.startsWith("ext_") || job.id?.startsWith("ext_"));
@@ -2166,7 +2274,19 @@ serve({
           uniqueJobsMap.set(dedupKey, {
             ...existing,
             ...job,
+            ...(mergedCvFile ? {
+              fit_score: cvOwner.fit_score,
+              baseline_score: cvOwner.baseline_score,
+              base_cv_score: cvOwner.base_cv_score,
+              tailored_score: cvOwner.tailored_score,
+              fit_verdict: cvOwner.fit_verdict,
+              analysis: cvOwner.analysis,
+              baseline_analysis: cvOwner.baseline_analysis,
+              ats_score_check: cvOwner.ats_score_check,
+              tailor_report: cvOwner.tailor_report,
+            } : {}),
             id: (existing.id?.startsWith("ext_") ? existing.id : job.id?.startsWith("ext_") ? job.id : (existing.id || job.id)),
+            user_instructions: existing.id?.startsWith("ext_") || !job.id?.startsWith("ext_") ? existing.user_instructions : job.user_instructions,
             profileId: existing.profileId || job.profileId,
             imported_by_profiles: mergedImportedBy.length ? mergedImportedBy : undefined,
             is_imported: isImported,
@@ -2175,7 +2295,7 @@ serve({
             status: mergedStatus,
             cv_file: mergedCvFile,
             cover_file: mergedCoverFile,
-            full_jd: mergedFullJd,
+            full_jd: mergedCvFile ? cvOwner.full_jd : mergedFullJd,
             is_hybrid: Boolean(existing.is_hybrid || job.is_hybrid),
             requires_sc: Boolean(existing.requires_sc || job.requires_sc)
           });
@@ -2456,12 +2576,13 @@ serve({
     if (url.pathname === "/api/ai/scenario" && req.method === "POST") {
       try {
         const body = await req.json();
-        const { prompt, jobId, currentTab } = body;
+        const { prompt, jobId, profileId, currentTab } = body;
         if (!prompt || !prompt.trim()) {
           return new Response(JSON.stringify({ success: false, error: "Missing prompt" }), { status: 400 });
         }
 
-        const activeProfile = profilesManager.getActiveProfile();
+        const activeProfile = profileId ? profilesManager.getProfile(profileId) : profilesManager.getActiveProfile();
+        if (!activeProfile) return Response.json({ success: false, error: "Candidate profile not found." }, { status: 404 });
         const outcome = await aiService.processScenario(prompt, activeProfile, { jobId, currentTab });
 
         if (outcome.action === "unsupported") {
@@ -2472,8 +2593,8 @@ serve({
           if (!jobId) {
             return new Response(JSON.stringify({ success: false, error: "Open a job before asking Scenario AI to edit its application." }), { status: 422, headers: { "Content-Type": "application/json" } });
           }
-          const seen = readSeenJobs();
-          const job = seen[jobId];
+          const snapshot = readSeenJobs();
+          const job = typeof jobId === "string" && Object.hasOwn(snapshot, jobId) ? snapshot[jobId] : undefined;
           if (!job) {
             return new Response(JSON.stringify({ success: false, error: "The open job is no longer in the saved feed. Refresh and select it again." }), { status: 404, headers: { "Content-Type": "application/json" } });
           }
@@ -2491,76 +2612,152 @@ serve({
           const location = job.location || "";
           const keySkills = [...(job.key_skills || [])];
           if (edit.mode === "emphasize" && term) keySkills.unshift(term);
-          const cleanCompany = safeSlug(company).replace(/-/g, "_");
-          const cleanRole = safeSlug(role).replace(/-/g, "_");
-          const candidateSlug = profileArtifactSlug(activeProfile);
           const savedProfileDocuments = job.tailored_by_profile?.[activeProfile.id] || {};
           const allProfiles = profilesManager.getAllProfiles();
-          const savedCv = savedProfileDocuments.cv_file && isProfileOwnerOfFile(savedProfileDocuments.cv_file, activeProfile, allProfiles)
-            ? savedProfileDocuments.cv_file
-            : (job.profileId === activeProfile.id && job.cv_file && isProfileOwnerOfFile(job.cv_file, activeProfile, allProfiles) ? job.cv_file : "");
-          const savedCover = savedProfileDocuments.cover_file && isProfileOwnerOfFile(savedProfileDocuments.cover_file, activeProfile, allProfiles)
-            ? savedProfileDocuments.cover_file
-            : (job.profileId === activeProfile.id && job.cover_file && isProfileOwnerOfFile(job.cover_file, activeProfile, allProfiles) ? job.cover_file : "");
-          const cvPath = savedCv || `cv/main_${candidateSlug}_${cleanCompany}_${cleanRole}.tex`;
-          const coverPath = savedCover || `cover_letters/cover_${candidateSlug}_${cleanCompany}_${cleanRole}.tex`;
-          let cvContent = await aiService.generateTailoredCV(activeProfile, { company, role, location, keySkills, fullJd }, undefined, undefined, prompt);
-          let coverContent = await aiService.generateTailoredCoverLetter(activeProfile, { company, role, location, keySkills, fullJd }, undefined, undefined, prompt);
-          if (edit.mode === "concise") cvContent = makeResumeConcise(cvContent);
-          if (edit.mode === "remove" && term) {
-            cvContent = removeGroundedTerm(cvContent, term);
-            coverContent = removeGroundedTerm(coverContent, term);
+          const ownsLegacy = job.profileId === activeProfile.id;
+          const existingPath = (...options: Array<string | undefined>) => options.find(path => path &&
+            isAllowedWorkspacePath(path) && isProfileOwnerOfFile(path, activeProfile, allProfiles) && existsSync(join(ROOT_DIR, path))) || "";
+          const savedCv = existingPath(savedProfileDocuments.cv_file, ownsLegacy ? job.cv_file : undefined);
+          const savedCover = existingPath(savedProfileDocuments.cover_file, ownsLegacy ? job.cover_file : undefined);
+          const editions = applicationEditions(job, activeProfile.id, savedCv, savedCover);
+          const language = savedCv || savedCover ? editions.resume_language : applicationLanguage(activeProfile, fullJd);
+          const paths = applicationPaths(activeProfile, company, role, jobId, language);
+          const editCv = edit.kind !== "cover";
+          const editCover = edit.kind !== "cv";
+          const cvPath = editCv ? paths.cvPath : savedCv;
+          const coverPath = editCover ? paths.coverPath : savedCover;
+          const english = language === "en" ? null : applicationPaths(activeProfile, company, role, jobId, language, true);
+          const cvEnglishPath = english && editCv ? english.cvPath : editions.cv_english_file;
+          const coverEnglishPath = english && editCover ? english.coverPath : editions.cover_english_file;
+
+          server.timeout(req, 0);
+          const editService = new AIService(aiService.getConfig());
+          const key = instructionKey(activeProfile.id, jobId);
+          const persistedInstructions = readJobInstructions()[key];
+          const savedInstructions = persistedInstructions ?? savedProfileDocuments.user_instructions ?? (ownsLegacy ? job.user_instructions : undefined);
+          const cvInstructions = [savedInstructions, prompt].filter(Boolean).join("\n");
+          const scoringTarget = { company, role, location, keySkills: job.key_skills || job.keySkills || [], fullJd };
+          const review = editCv
+            ? await getAtsReview(editService, activeProfile, scoringTarget, savedProfileDocuments.ats_keyword_review)
+            : currentAtsReview(activeProfile, scoringTarget, savedProfileDocuments.ats_keyword_review);
+          const target = { company, role, location, keySkills, fullJd, ...(review ? { atsKeywords: review.keywords } : {}) };
+          const scoringJob = review ? { ...scoringTarget, atsKeywords: review.keywords } : scoringTarget;
+          const comparison = makeCvComparison(activeProfile, scoringJob, language);
+          const read = (path: string) => path ? readFileSync(join(ROOT_DIR, path), "utf-8") : "";
+          const generateCv = (lang: SupportedLanguage, previousPath: string) =>
+            generateScoreCheckedCv(lang === language ? comparison : makeCvComparison(activeProfile, scoringJob, lang, comparison.profileAnalysis),
+              async feedback => {
+                let content = await editService.generateTailoredCV(activeProfile, target, lang, true, cvInstructions, feedback);
+                if (edit.mode === "concise") content = makeResumeConcise(content);
+                if (edit.mode === "remove" && term && !resumeOmissions(prompt).length) content = removeGroundedTerm(content, term);
+                return content;
+              },
+              {
+                previousContent: savedProfileDocuments.profile_version === activeProfile.profileVersion ? read(previousPath) : undefined,
+                retry: editService.getConfig().provider !== "builtin",
+                allowBaseFallback: false,
+              });
+          const generateCover = async (lang: SupportedLanguage, cvTex?: string) => {
+            const content = await editService.generateTailoredCoverLetter(activeProfile, target, lang, true, prompt, false, cvTex);
+            return edit.mode === "remove" && term ? removeGroundedTerm(content, term) : content;
+          };
+          const draft = editCv ? await generateCv(language, savedCv) : undefined;
+          const cvContent = draft?.content ?? read(cvPath);
+          const cvScoreCheck = editCv ? draft?.scoreCheck : savedProfileDocuments.ats_score_check;
+          const report = editCv ? editService.getLastTailorReport() : savedProfileDocuments.tailor_report;
+          const coverContent = editCover ? await generateCover(language, cvContent) : read(coverPath);
+          const cvEnglishContent = english && editCv ? (await generateCv("en", existingPath(editions.cv_english_file))).content : "";
+          const coverEnglishContent = english && editCover ? await generateCover("en", cvEnglishContent || read(editions.cv_english_file)) : "";
+
+          const seen = readSeenJobs();
+          const latestJob = seen[jobId];
+          const recentProfile = profilesManager.getProfile(activeProfile.id);
+          const latestDocuments = latestJob?.tailored_by_profile?.[activeProfile.id] || {};
+          if (!latestJob || !recentProfile || recentProfile.profileVersion !== activeProfile.profileVersion ||
+              latestJob.full_jd !== job.full_jd || latestJob.summary !== job.summary ||
+              latestDocuments.updatedAt !== savedProfileDocuments.updatedAt || readJobInstructions()[key] !== persistedInstructions) {
+            return Response.json({ success: false, error: "This application changed while editing. Run the instruction again." }, { status: 409 });
           }
-          if (edit.kind !== "cover") writeFileSync(join(ROOT_DIR, cvPath), cvContent, "utf-8");
-          if (edit.kind !== "cv") writeFileSync(join(ROOT_DIR, coverPath), coverContent, "utf-8");
-          const baselineAnalysis = analyzeApplication(activeProfile, { company, role, location, keySkills, fullJd });
-          const tailoredAnalysis = analyzeTailoredResume(cvContent, { company, role, location, keySkills, fullJd }, activeProfile, baselineAnalysis);
+          if (editCv) {
+            writeFileSync(join(ROOT_DIR, cvPath), cvContent, "utf-8");
+            if (cvEnglishPath) writeFileSync(join(ROOT_DIR, cvEnglishPath), cvEnglishContent, "utf-8");
+            saveJobInstructions(activeProfile.id, jobId, cvInstructions);
+          }
+          if (editCover) {
+            writeFileSync(join(ROOT_DIR, coverPath), coverContent, "utf-8");
+            if (coverEnglishPath) writeFileSync(join(ROOT_DIR, coverEnglishPath), coverEnglishContent, "utf-8");
+          }
+          const status = draftStatus(latestJob, recentProfile, jobId);
+          const baselineAnalysis = comparison.profileAnalysis;
+          const baseCvScore = cvContent ? comparison.base.analysis.overallScore : null;
+          const tailoredAnalysis = draft?.analysis ?? (cvContent ? comparison.score(cvContent) : baselineAnalysis);
           const profileEdit = {
-            ...(job.tailored_by_profile?.[activeProfile.id] || {}),
+            ...latestDocuments,
+            ...(editCv ? {
+              applied_instructions: cvInstructions, user_instructions: cvInstructions,
+              applied_global_instructions: activeProfile.globalResumeInstructions || "",
+              profile_version: activeProfile.profileVersion || 1, is_deep_tailored: true, tailor_report: report,
+              ats_keyword_review: review,
+            } : {}),
             cv_file: cvPath,
             cover_file: coverPath,
-            status: "drafted",
+            cv_english_file: cvEnglishPath,
+            cover_english_file: coverEnglishPath,
+            resume_language: language,
+            status,
             analysis: tailoredAnalysis,
             baseline_analysis: baselineAnalysis,
             fit_score: tailoredAnalysis.overallScore,
             baseline_score: baselineAnalysis.overallScore,
-            tailored_score: tailoredAnalysis.overallScore,
+            base_cv_score: baseCvScore,
+            tailored_score: cvContent ? tailoredAnalysis.overallScore : null,
+            ats_score_check: cvScoreCheck,
             updatedAt: new Date().toISOString()
           };
           seen[jobId] = {
-            ...job,
+            ...latestJob,
             tailored_by_profile: {
-              ...(job.tailored_by_profile || {}),
+              ...latestJob.tailored_by_profile,
               [activeProfile.id]: profileEdit
             },
-            ...((!job.profileId || job.profileId === activeProfile.id) ? {
+            ...(latestJob.profileId === activeProfile.id ? {
               profileId: activeProfile.id,
               cv_file: cvPath,
               cover_file: coverPath,
-              status: "drafted",
+              status,
               analysis: tailoredAnalysis,
               baseline_analysis: baselineAnalysis,
               fit_score: tailoredAnalysis.overallScore,
               baseline_score: baselineAnalysis.overallScore,
-              tailored_score: tailoredAnalysis.overallScore
+              tailored_score: cvContent ? tailoredAnalysis.overallScore : null
             } : {})
           };
           saveSeenJobs(seen);
-          profilesManager.updateActiveProfileTracker(jobId, { status: "drafted", cvFile: cvPath, coverFile: coverPath, fitRating: String(tailoredAnalysis.overallScore), notes: `Scenario edit: ${prompt}` });
+          profilesManager.updateActiveProfileTracker(jobId, { status, cvFile: cvPath, coverFile: coverPath, fitRating: String(tailoredAnalysis.overallScore), notes: "Scenario edit: " + prompt }, activeProfile.id);
           return new Response(JSON.stringify({
             success: true,
             action: "edit_application",
             explanation: `Updated the open ${edit.kind === "cv" ? "resume" : edit.kind === "cover" ? "cover letter" : "application documents"}.`,
+            jobId,
+            profileId: activeProfile.id,
             cvPath,
             coverPath,
+            cvEnglishPath,
+            coverEnglishPath,
+            language,
+            languageName: LANGUAGE_PACKS[language].name,
+            hasDualLanguage: Boolean(cvEnglishPath || coverEnglishPath),
+            ...(editCv ? { user_instructions: cvInstructions, tailorReport: report, is_deep_tailored: true } : {}),
             cvContent,
             coverContent,
             analysis: tailoredAnalysis,
             baselineAnalysis,
             fit_score: tailoredAnalysis.overallScore,
             baseline_score: baselineAnalysis.overallScore,
-            tailored_score: tailoredAnalysis.overallScore,
-            status: "drafted"
+            base_cv_score: baseCvScore,
+            tailored_score: cvContent ? tailoredAnalysis.overallScore : null,
+            ats_score_check: cvScoreCheck,
+            status
           }), { headers: { "Content-Type": "application/json" } });
         }
 
@@ -2615,6 +2812,7 @@ serve({
           headers: { "Content-Type": "application/json" }
         });
       } catch (err: any) {
+        if (err instanceof CvScoreRegression) return Response.json({ success: false, error: err.message, code: "ats_score_regression" }, { status: 409 });
         return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500 });
       }
     }
@@ -2953,13 +3151,35 @@ serve({
       }
     }
 
+    if (url.pathname === "/api/jobs/instructions" && req.method === "POST") {
+      try {
+        const { jobId, profileId, instructions } = await req.json();
+        if (typeof jobId !== "string" || typeof profileId !== "string" || typeof instructions !== "string") {
+          return Response.json({ success: false, error: "Missing job, candidate, or instructions." }, { status: 400 });
+        }
+        const seen = readSeenJobs();
+        if (!Object.hasOwn(seen, jobId) || !profilesManager.getProfile(profileId)) {
+          return Response.json({ success: false, error: "The job or candidate could not be found." }, { status: 404 });
+        }
+        const saved = instructions.trim();
+        saveJobInstructions(profileId, jobId, saved);
+        return Response.json({ success: true, user_instructions: saved });
+      } catch (err: any) {
+        return Response.json({ success: false, error: err.message }, { status: 500 });
+      }
+    }
+
     // API: POST /api/tailor (Curate Tailored CV & Cover Letter for a Role)
     if (url.pathname === "/api/tailor" && req.method === "POST") {
       try {
+        server.timeout(req, 0);
         const body = await req.json();
-        const { jobId, force, deepTailor, userInstructions } = body;
+        const { jobId, force, deepTailor, userInstructions, bypassPolicy } = body;
+        const isBypassPolicy = Boolean(bypassPolicy);
         const cleanInstructions = typeof userInstructions === "string" ? userInstructions.trim() : "";
-        const activeProfile = profilesManager.getActiveProfile();
+        const activeProfile = body.profileId ? profilesManager.getProfile(body.profileId) : profilesManager.getActiveProfile();
+        if (!activeProfile) return Response.json({ success: false, error: "Candidate profile not found." }, { status: 404 });
+        const tailorService = new AIService(aiService.getConfig());
         const hasExp = (activeProfile.experience || []).some(e => e.bullets && e.bullets.length > 0);
         const hasText = activeProfile.sourceResume?.text && activeProfile.sourceResume.text.trim().length > 100;
         const hasSkills = Object.values(activeProfile.skills || {}).some(v => Array.isArray(v) && v.length > 0);
@@ -2975,13 +3195,20 @@ serve({
         const storedJob = seen[jobId] || {};
         const storedProfileTailoring = storedJob.tailored_by_profile?.[activeProfile.id] || {};
         const ownsLegacyJobFields = !storedJob.profileId || storedJob.profileId === activeProfile.id;
-        const hasExplicitInstructions = Object.prototype.hasOwnProperty.call(body, "userInstructions");
-        const isDeepTailor = Boolean(deepTailor !== undefined ? deepTailor : activeProfile.enableDeepTailor);
+        const hasExplicitInstructions = typeof userInstructions === "string";
+        const globalResumeInstructions = activeProfile.globalResumeInstructions?.trim() || "";
+        const isDeepTailor = typeof deepTailor === "boolean" ? deepTailor : Boolean(hasExplicitInstructions || activeProfile.enableDeepTailor);
         const previousDeepTailor = storedProfileTailoring.is_deep_tailored ?? (ownsLegacyJobFields ? storedJob.is_deep_tailored : undefined);
         const deepTailorChanged = previousDeepTailor !== undefined && previousDeepTailor !== isDeepTailor;
-        const effectiveInstructions = hasExplicitInstructions
-          ? cleanInstructions
-          : (storedProfileTailoring.user_instructions || (ownsLegacyJobFields ? storedJob.user_instructions : "") || "");
+        const previousInstructions = storedProfileTailoring.user_instructions ?? (ownsLegacyJobFields ? storedJob.user_instructions : undefined) ?? "";
+        const previousGlobalInstructions = storedProfileTailoring.applied_global_instructions ?? "";
+        const globalInstructionsChanged = previousGlobalInstructions !== globalResumeInstructions;
+        const profileContentChanged = storedProfileTailoring.profile_version !== (activeProfile.profileVersion || 1);
+        if (hasExplicitInstructions && Object.hasOwn(seen, jobId)) saveJobInstructions(activeProfile.id, jobId, cleanInstructions);
+        const persistedInstructions = readJobInstructions()[instructionKey(activeProfile.id, jobId)];
+        const effectiveInstructions = hasExplicitInstructions ? cleanInstructions : (persistedInstructions ?? previousInstructions);
+        const appliedInstructions = isDeepTailor ? effectiveInstructions : "";
+        const instructionsChanged = globalInstructionsChanged || profileContentChanged || appliedInstructions !== (storedProfileTailoring.applied_instructions ?? (previousDeepTailor ? previousInstructions : ""));
 
         const incomingJob = body.job || {};
         const rawCompany = body.company || incomingJob.company || storedJob.company || "";
@@ -3012,71 +3239,87 @@ serve({
           const fetchedJd = await fetchJobDescription(storedJob);
           if (fetchedJd && fetchedJd.length > 50) {
             fullJd = fetchedJd;
-            storedJob.full_jd = fullJd;
-            seen[jobId] = { ...storedJob, full_jd: fullJd };
-            saveSeenJobs(seen);
+            const latest = readSeenJobs();
+            if (latest[jobId] && latest[jobId].full_jd === storedJob.full_jd) {
+              latest[jobId].full_jd = fullJd;
+              saveSeenJobs(latest);
+            }
           }
         }
         if (fullJd.length < 80) {
           return new Response(JSON.stringify({ success: false, error: "Add the complete job description before tailoring. A title and skill list are not enough for a trustworthy ATS analysis." }), { status: 422, headers: { "Content-Type": "application/json" } });
         }
-        const analysis = analyzeApplication(activeProfile, { company, role, location, keySkills, fullJd });
+        const target = { company, role, location, keySkills, fullJd };
+        const jobSignature = createHash("sha256").update(JSON.stringify(target)).digest("hex");
+        const needsRegeneration = force || deepTailorChanged || instructionsChanged || jobSignature !== storedProfileTailoring.job_signature;
+        const analysis = analyzeApplication(activeProfile, target);
         if (!force && (analysis.gates.eligibility.verdict === "FAIL" || analysis.gates.language.verdict === "FAIL")) {
           return new Response(JSON.stringify({ success: false, error: "This role fails a mandatory eligibility or language gate.", analysis }), { status: 409, headers: { "Content-Type": "application/json" } });
         }
-        
-        const candidateSlug = profileArtifactSlug(activeProfile);
-        const cleanCompany = (company || "Company").replace(/[^a-zA-Z0-9]/g, "_").toLowerCase();
-        const cleanRole = (role || "Role").replace(/[^a-zA-Z0-9]/g, "_").toLowerCase();
-        
-        let detectedLang = (activeProfile.preferredLanguage as SupportedLanguage);
-        // Guard against legacy corrupted "de" language on UK/English profiles:
-        if (detectedLang === "de") {
-          const isCandidateUk = /united kingdom|\buk\b|\bgb\b|england|scotland|wales/i.test([activeProfile.country || "", activeProfile.location || "", activeProfile.postcode || ""].join(" "));
-          const resumeIsEnglish = activeProfile.sourceResume?.text && detectLanguageDeterministically(activeProfile.sourceResume.text, activeProfile.country) === "en";
-          if (isCandidateUk && resumeIsEnglish) {
-            detectedLang = "en";
-          }
+        const policyReasons = isDeepTailor ? detectPolicyBypassReasons(appliedInstructions) : [];
+        if (policyReasons.length && !isBypassPolicy) {
+          return Response.json({
+            success: false,
+            code: "policy_bypass_required",
+            title: "Authoring Policy Confirmation",
+            error: "Your custom instructions ask to rewrite or replace recorded experience or technologies beyond your profile facts.",
+            reasons: policyReasons,
+            atsNotice: "If you choose Apply & Bypass Policy, PDF styling, ATS-friendly single-column layout, and text parsing checks remain enforced.",
+          }, { status: 409 });
         }
-        if (!detectedLang) {
-          detectedLang = detectLanguageDeterministically(activeProfile.sourceResume?.text, activeProfile.country) ||
-                         detectLanguageDeterministically(fullJd, activeProfile.country) ||
-                         "en";
-        }
+        const scoringTarget = Object.hasOwn(seen, jobId) ? {
+          ...target, keySkills: storedJob.key_skills || storedJob.keySkills || [],
+        } : target;
+        const review = await getAtsReview(tailorService, activeProfile, scoringTarget, storedProfileTailoring.ats_keyword_review);
+        const resumeTarget = review ? { ...target, atsKeywords: review.keywords } : target;
+        const scoringJob = review ? { ...scoringTarget, atsKeywords: review.keywords } : scoringTarget;
+        
+        const detectedLang = applicationLanguage(activeProfile, fullJd);
         const isNonEnglish = detectedLang !== "en";
-        const langPack = LANGUAGE_PACKS[detectedLang] || LANGUAGE_PACKS.en;
-
-        const cvPath = isNonEnglish
-          ? `cv/main_${candidateSlug}_${cleanCompany}_${cleanRole}_${detectedLang}.tex`
-          : `cv/main_${candidateSlug}_${cleanCompany}_${cleanRole}.tex`;
-        const coverPath = isNonEnglish
-          ? `cover_letters/cover_${candidateSlug}_${cleanCompany}_${cleanRole}_${detectedLang}.tex`
-          : `cover_letters/cover_${candidateSlug}_${cleanCompany}_${cleanRole}.tex`;
+        const langPack = LANGUAGE_PACKS[detectedLang];
+        const { cvPath, coverPath, cleanCompany, cleanRole } = applicationPaths(activeProfile, company, role, jobId, detectedLang);
 
         const cvFullPath = join(ROOT_DIR, cvPath);
         const coverFullPath = join(ROOT_DIR, coverPath);
+        const comparison = makeCvComparison(activeProfile, scoringJob, detectedLang);
+        const scoreOptions = {
+          retry: tailorService.getConfig().provider !== "builtin",
+          allowBaseFallback: !appliedInstructions.trim(),
+          bypassScoreGuard: isBypassPolicy,
+        };
 
         let cvContent = "";
         let coverContent = "";
+        let cvScoreCheck: CvScoreCheck | undefined;
+        const writes: Array<[string, string]> = [];
 
         // Regenerate if force requested, user instructions provided, file doesn't exist, deep alignment changed, or file is a legacy basic stub / wrong language
         const hasUnchangedSansBackbone = Boolean(activeProfile.latexBackbone &&
           upgradeLegacyAtsBackbone(activeProfile.latexBackbone) !== activeProfile.latexBackbone);
-        const isCvStale = !existsSync(cvFullPath) || force || deepTailorChanged || Boolean(effectiveInstructions) || (() => {
-          const content = readFileSync(cvFullPath, "utf-8");
+        const savedCv = existsSync(cvFullPath) ? readFileSync(cvFullPath, "utf-8") : "";
+        const isCvStale = !savedCv || needsRegeneration || (() => {
+          const content = savedCv;
+          if (comparison.score(content).overallScore < comparison.base.analysis.overallScore) return true;
           if (content.split("\n").length < 100) return true;
           if (detectedLang === "de" && !/\\section\{Profil\}/i.test(content)) return true;
           if ((hasUnchangedSansBackbone || !activeProfile.latexBackbone) && /\\setmainfont\{(?:Arial|Liberation Sans)\}|\\renewcommand\{\\familydefault\}\{\\sfdefault\}/i.test(content)) return true;
           return false;
         })();
         if (isCvStale) {
-          cvContent = await aiService.generateTailoredCV(activeProfile, { company, role, location, keySkills, fullJd }, detectedLang, isDeepTailor, effectiveInstructions);
-          writeFileSync(cvFullPath, cvContent);
+          const draft = await generateScoreCheckedCv(comparison,
+            feedback => tailorService.generateTailoredCV(activeProfile, resumeTarget, detectedLang, isDeepTailor, appliedInstructions, feedback, isBypassPolicy),
+            { ...scoreOptions, previousContent: profileContentChanged ? undefined : savedCv });
+          cvContent = draft.content;
+          cvScoreCheck = draft.scoreCheck;
+          writes.push([cvFullPath, cvContent]);
         } else {
-          cvContent = readFileSync(cvFullPath, "utf-8");
+          cvContent = savedCv;
+          cvScoreCheck = storedProfileTailoring.ats_score_check;
         }
 
-        const isCoverStale = !existsSync(coverFullPath) || force || deepTailorChanged || Boolean(effectiveInstructions) || (() => {
+        const primaryTailorReport = cvScoreCheck?.outcome === "kept_base" ? null
+          : tailorService.getLastTailorReport() ?? storedProfileTailoring.tailor_report;
+        const isCoverStale = !existsSync(coverFullPath) || needsRegeneration || (() => {
           const content = readFileSync(coverFullPath, "utf-8");
           if (content.split("\n").length < 20) return true;
           if (detectedLang === "de" && /Dear Hiring/i.test(content)) return true;
@@ -3086,8 +3329,8 @@ serve({
           return false;
         })();
         if (isCoverStale) {
-          coverContent = await aiService.generateTailoredCoverLetter(activeProfile, { company, role, location, keySkills, fullJd }, detectedLang, isDeepTailor, effectiveInstructions);
-          writeFileSync(coverFullPath, coverContent);
+          coverContent = await tailorService.generateTailoredCoverLetter(activeProfile, { company, role, location, keySkills, fullJd }, detectedLang, isDeepTailor, appliedInstructions, isBypassPolicy, cvContent);
+          writes.push([coverFullPath, coverContent]);
         } else {
           coverContent = readFileSync(coverFullPath, "utf-8");
         }
@@ -3099,13 +3342,17 @@ serve({
         let coverEnglishContent = "";
 
         if (isNonEnglish) {
-          cvEnglishPath = `cv/main_${candidateSlug}_${cleanCompany}_${cleanRole}_en.tex`;
-          coverEnglishPath = `cover_letters/cover_${candidateSlug}_${cleanCompany}_${cleanRole}_en.tex`;
+          const english = applicationPaths(activeProfile, company, role, jobId, detectedLang, true);
+          cvEnglishPath = english.cvPath;
+          coverEnglishPath = english.coverPath;
           const cvEnFull = join(ROOT_DIR, cvEnglishPath);
           const coverEnFull = join(ROOT_DIR, coverEnglishPath);
 
-          const isCvEnStale = !existsSync(cvEnFull) || force || deepTailorChanged || Boolean(effectiveInstructions) || (() => {
-            const content = readFileSync(cvEnFull, "utf-8");
+          const englishComparison = makeCvComparison(activeProfile, scoringJob, "en", comparison.profileAnalysis);
+          const savedEnglishCv = existsSync(cvEnFull) ? readFileSync(cvEnFull, "utf-8") : "";
+          const isCvEnStale = !savedEnglishCv || needsRegeneration || (() => {
+            const content = savedEnglishCv;
+            if (englishComparison.score(content).overallScore < englishComparison.base.analysis.overallScore) return true;
             if (content.split("\n").length < 100) return true;
             if (/\\resumeItem\{(?:Automatisierung|Konzeption|Entwicklung|Implementierung|Zusammenarbeit|Vorbereitung|Mitarbeit|Durchf\u00fchrung|Anwendung|Master Thesis)/i.test(content)) return true;
             if (/\\resumeSubheading\{[^}]*\}\{[^}]*\}\{[^}]*(?:Ingenieurin|Mitarbeiterin|Praktikant|Wissenschaftliche)/i.test(content)) return true;
@@ -3113,13 +3360,16 @@ serve({
           })();
 
           if (isCvEnStale) {
-            cvEnglishContent = await aiService.generateTailoredCV(activeProfile, { company, role, location, keySkills, fullJd }, "en", isDeepTailor, effectiveInstructions);
-            writeFileSync(cvEnFull, cvEnglishContent);
+            const draft = await generateScoreCheckedCv(englishComparison,
+              feedback => tailorService.generateTailoredCV(activeProfile, resumeTarget, "en", isDeepTailor, appliedInstructions, feedback, isBypassPolicy),
+              { ...scoreOptions, previousContent: profileContentChanged ? undefined : savedEnglishCv });
+            cvEnglishContent = draft.content;
+            writes.push([cvEnFull, cvEnglishContent]);
           } else {
-            cvEnglishContent = readFileSync(cvEnFull, "utf-8");
+            cvEnglishContent = savedEnglishCv;
           }
 
-          const isCoverEnStale = !existsSync(coverEnFull) || force || deepTailorChanged || Boolean(effectiveInstructions) || (() => {
+          const isCoverEnStale = !existsSync(coverEnFull) || needsRegeneration || (() => {
             const content = readFileSync(coverEnFull, "utf-8");
             if (content.split("\n").length < 20) return true;
             if (/Sehr geehrte|Mit freundlichen|hiermit bewerbe/i.test(content)) return true;
@@ -3128,80 +3378,82 @@ serve({
           })();
 
           if (isCoverEnStale) {
-            coverEnglishContent = await aiService.generateTailoredCoverLetter(activeProfile, { company, role, location, keySkills, fullJd }, "en", isDeepTailor, effectiveInstructions);
-            writeFileSync(coverEnFull, coverEnglishContent);
+            coverEnglishContent = await tailorService.generateTailoredCoverLetter(activeProfile, { company, role, location, keySkills, fullJd }, "en", isDeepTailor, appliedInstructions, isBypassPolicy, cvEnglishContent);
+            writes.push([coverEnFull, coverEnglishContent]);
           } else {
             coverEnglishContent = readFileSync(coverEnFull, "utf-8");
           }
         }
 
-        // Dual ATS Evaluation: Baseline master profile fit vs. Tailored document score
-        const baselineAnalysis = analysis;
-        const tailoredAnalysis = analyzeTailoredResume(
-          cvContent,
-          { company, role, location, keySkills, fullJd },
-          activeProfile,
-          baselineAnalysis
-        );
+        const tailorReport = primaryTailorReport;
+        const baselineAnalysis = comparison.profileAnalysis;
+        const baseCvScore = comparison.base.analysis.overallScore;
+        const tailoredAnalysis = comparison.score(cvContent);
 
         // Update Tracker with tailored fit rating
-        const tailorReport = aiService.getLastTailorReport();
-        const currentSeenStatus = seen[jobId]?.status;
-        const currentTrackerStatus = activeProfile.tracker?.[jobId]?.status || activeProfile.tracker?.[getJobDedupKey(seen[jobId] || { company, title: role })]?.status;
-        const currentStatus = currentSeenStatus || currentTrackerStatus || "new";
-        const preservedStatus = (currentStatus === "applied" || currentStatus === "interview" || currentStatus === "offered") 
-          ? currentStatus 
-          : "drafted";
+        const latestSeen = readSeenJobs();
+        const recentProfile = profilesManager.getProfile(activeProfile.id);
+        if (!recentProfile || recentProfile.profileVersion !== activeProfile.profileVersion ||
+            readJobInstructions()[instructionKey(activeProfile.id, jobId)] !== persistedInstructions ||
+            latestSeen[jobId]?.tailored_by_profile?.[activeProfile.id]?.updatedAt !== storedProfileTailoring.updatedAt ||
+            (Object.hasOwn(seen, jobId) && !Object.hasOwn(latestSeen, jobId))) {
+          return Response.json({ success: false, error: "This application changed while generating. Tailor again to use the latest details." }, { status: 409 });
+        }
+        const preservedStatus = draftStatus(latestSeen[jobId], recentProfile, jobId);
+        for (const [path, content] of writes) writeFileSync(path, content, "utf-8");
 
-        updateTracker(company, role, preservedStatus, cvPath, coverPath, tailoredAnalysis.overallScore, seen[jobId]?.url || "", activeProfile, jobId, Boolean(seen[jobId]?.relisted_from));
-        profilesManager.updateActiveProfileTracker(jobId || `${cleanCompany}_${cleanRole}`, {
-          status: preservedStatus,
-          cvFile: cvPath,
-          coverFile: coverPath,
-          fitRating: String(tailoredAnalysis.overallScore),
-          notes: isDeepTailor 
-            ? (tailorReport?.isAiSuccess ? `Deep AI Matched (${tailorReport.engineModel})` : "Deep Local Matched (AI Offline)")
-            : "Standard Matched"
-        });
+        updateTracker(company, role, preservedStatus, cvPath, coverPath, tailoredAnalysis.overallScore, latestSeen[jobId]?.url || "", recentProfile, jobId, Boolean(jobId));
 
         // Update seen_jobs with candidate-isolated tailored analysis and dual scores
-        if (seen[jobId]) {
-          if (!seen[jobId].tailored_by_profile) {
-            seen[jobId].tailored_by_profile = {};
+        if (latestSeen[jobId]) {
+          if (!latestSeen[jobId].tailored_by_profile) {
+            latestSeen[jobId].tailored_by_profile = {};
           }
-          seen[jobId].tailored_by_profile[activeProfile.id] = {
+          latestSeen[jobId].tailored_by_profile[activeProfile.id] = {
             cv_file: cvPath,
             cover_file: coverPath,
+            cv_english_file: cvEnglishPath,
+            cover_english_file: coverEnglishPath,
+            resume_language: detectedLang,
+            job_signature: jobSignature,
             tailored_score: tailoredAnalysis.overallScore,
             baseline_score: baselineAnalysis.overallScore,
+            base_cv_score: baseCvScore,
+            ats_score_check: cvScoreCheck,
             is_deep_tailored: isDeepTailor,
+            policy_bypassed: isBypassPolicy,
             user_instructions: effectiveInstructions,
+            applied_instructions: appliedInstructions,
+            applied_global_instructions: globalResumeInstructions,
+            profile_version: activeProfile.profileVersion || 1,
             status: preservedStatus,
             analysis: tailoredAnalysis,
             tailor_report: tailorReport,
+            ats_keyword_review: review,
             updatedAt: new Date().toISOString()
           };
 
           // Only overwrite top-level legacy fields if this job is mapped to the active candidate
-          if (!seen[jobId].profileId || seen[jobId].profileId === activeProfile.id) {
-            seen[jobId].profileId = activeProfile.id;
-            seen[jobId].status = preservedStatus;
-            seen[jobId].cv_file = cvPath;
-            seen[jobId].cover_file = coverPath;
-            seen[jobId].fit_score = tailoredAnalysis.overallScore;
-            seen[jobId].baseline_score = baselineAnalysis.overallScore;
-            seen[jobId].tailored_score = tailoredAnalysis.overallScore;
-            seen[jobId].is_deep_tailored = isDeepTailor;
-            seen[jobId].user_instructions = effectiveInstructions;
-            seen[jobId].analysis = tailoredAnalysis;
-            seen[jobId].baseline_analysis = baselineAnalysis;
-            seen[jobId].tailor_report = tailorReport;
+          if (latestSeen[jobId].profileId === activeProfile.id) {
+            latestSeen[jobId].status = preservedStatus;
+            latestSeen[jobId].cv_file = cvPath;
+            latestSeen[jobId].cover_file = coverPath;
+            latestSeen[jobId].fit_score = tailoredAnalysis.overallScore;
+            latestSeen[jobId].baseline_score = baselineAnalysis.overallScore;
+            latestSeen[jobId].tailored_score = tailoredAnalysis.overallScore;
+            latestSeen[jobId].is_deep_tailored = isDeepTailor;
+            latestSeen[jobId].user_instructions = effectiveInstructions;
+            latestSeen[jobId].analysis = tailoredAnalysis;
+            latestSeen[jobId].baseline_analysis = baselineAnalysis;
+            latestSeen[jobId].tailor_report = tailorReport;
           }
-          saveSeenJobs(seen);
+          saveSeenJobs(latestSeen);
         }
 
         return new Response(JSON.stringify({
           success: true,
+          jobId,
+          profileId: activeProfile.id,
           cvPath,
           coverPath,
           cvFile: cvPath,
@@ -3209,7 +3461,6 @@ serve({
           cvContent,
           coverContent,
           user_instructions: effectiveInstructions,
-          coverContent,
           language: detectedLang,
           languageName: langPack.name,
           hasDualLanguage: isNonEnglish,
@@ -3222,17 +3473,29 @@ serve({
           baselineAnalysis: baselineAnalysis,
           fit_score: tailoredAnalysis.overallScore,
           baseline_score: baselineAnalysis.overallScore,
+          base_cv_score: baseCvScore,
           tailored_score: tailoredAnalysis.overallScore,
+          ats_score_check: cvScoreCheck,
           is_deep_tailored: isDeepTailor,
+          policy_bypassed: isBypassPolicy,
           tailorReport,
           status: preservedStatus,
           message: isNonEnglish
             ? `Tailored CV & Cover Letter drafted in ${langPack.name} (plus English edition) for ${company}`
-            : `Tailored CV & Cover Letter drafted for ${company} (${baselineAnalysis.overallScore}% Baseline ➔ ${tailoredAnalysis.overallScore}% Tailored ATS)`
+            : `CV & Cover Letter saved for ${company} (${baseCvScore}% Base CV ➔ ${tailoredAnalysis.overallScore}% Tailored CV)`
         }), {
           headers: { "Content-Type": "application/json" }
         });
       } catch (err: any) {
+        if (err instanceof CvScoreRegression) {
+          return Response.json({
+            success: false,
+            error: err.message,
+            code: "ats_score_regression",
+            title: "ATS Score Guard Notice",
+            atsNotice: "You can keep your existing CV or choose Apply & Bypass Policy to save this rewrite anyway while preserving PDF styling, ATS layout, and text parsing.",
+          }, { status: 409 });
+        }
         return new Response(JSON.stringify({ success: false, error: err.message }), { status: 500 });
       }
     }
@@ -3241,58 +3504,42 @@ serve({
     if (url.pathname === "/api/status" && req.method === "POST") {
       try {
         const body = await req.json();
-        const { jobId, company, role, status, url: jobUrl } = body;
-        
-        const activeProfile = profilesManager.getActiveProfile();
-        const seenForScore = readSeenJobs();
-        const sourceJob = seenForScore[jobId] || { company, title: role, url: jobUrl };
+        const { jobId, profileId, status } = body;
+        const activeProfile = profileId ? profilesManager.getProfile(profileId) : profilesManager.getActiveProfile();
+        if (!activeProfile) return Response.json({ success: false, error: "Candidate profile not found." }, { status: 404 });
+        if (!["new", "drafted", "applied", "interview", "offered", "rejected", "archived", "ignored"].includes(status)) {
+          return Response.json({ success: false, error: "Invalid application status." }, { status: 400 });
+        }
+
+        const seen = readSeenJobs();
+        const sourceJob = typeof jobId === "string" && Object.hasOwn(seen, jobId) ? seen[jobId] : undefined;
+        if (!sourceJob) return Response.json({ success: false, error: "Job posting not found." }, { status: 404 });
+
+        const company = sourceJob.company || "Company";
+        const role = sourceJob.title || sourceJob.role || "Role";
         const statusAnalysis = analyzeApplication(activeProfile, {
-          company: company || sourceJob.company || "",
-          role: role || sourceJob.title || "",
+          company, role,
           location: sourceJob.location || "",
           fullJd: sourceJob.full_jd || sourceJob.summary || "",
           keySkills: sourceJob.key_skills || [],
         });
+        const saved = sourceJob.tailored_by_profile?.[activeProfile.id] || {};
+        const tracked = activeProfile.tracker?.[jobId];
+        const ownsLegacy = !sourceJob.profileId || sourceJob.profileId === activeProfile.id;
+        const allProfiles = profilesManager.getAllProfiles();
+        const ownedFile = (path: string | undefined) => path && isProfileOwnerOfFile(path, activeProfile, allProfiles) ? path : "";
+        const cv = ownedFile(saved.cv_file || tracked?.cvFile) || (ownsLegacy ? ownedFile(sourceJob.cv_file) : "");
+        const cover = ownedFile(saved.cover_file || tracked?.coverFile) || (ownsLegacy ? ownedFile(sourceJob.cover_file) : "");
+        updateTracker(company, role, status, cv, cover, statusAnalysis.overallScore, sourceJob.url || "", activeProfile, jobId, true);
 
-        const targetDedup = getJobDedupKey({ company: company || sourceJob.company, title: role || sourceJob.title, url: jobUrl || sourceJob.url });
-        const simpleKey = `${company || sourceJob.company}_${role || sourceJob.title}`.toLowerCase();
-        const listingScoped = Boolean(sourceJob.relisted_from);
-        const existingTracked = listingScoped
-          ? activeProfile.tracker?.[jobId] || {}
-          : activeProfile.tracker?.[targetDedup] || activeProfile.tracker?.[jobId] || activeProfile.tracker?.[simpleKey] || {};
-        const effectiveCv = sourceJob.cv_file || existingTracked.cvFile || "";
-        const effectiveCover = sourceJob.cover_file || existingTracked.coverFile || "";
-
-        updateTracker(company || sourceJob.company, role || sourceJob.title, status, effectiveCv, effectiveCover, statusAnalysis.overallScore, jobUrl || sourceJob.url, activeProfile, jobId, listingScoped);
-
-        const seen = seenForScore;
-        const normComp = (company || sourceJob.company || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-        const normRole = (role || sourceJob.title || "").toLowerCase().replace(/[–—]/g, "-").replace(/[^a-z0-9]/g, "");
-
-        let updatedCount = 0;
-        for (const [k, v] of Object.entries(seen)) {
-          const vComp = (v.company || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-          const vRole = (v.title || "").toLowerCase().replace(/[–—]/g, "-").replace(/[^a-z0-9]/g, "");
-          const vDedup = getJobDedupKey(v);
-
-          if (k === jobId || (!listingScoped && v.availability_status !== "expired" && vDedup === targetDedup && (normComp && normRole && vComp === normComp && vRole === normRole))) {
-            seen[k].status = status;
-            seen[k].profileId = activeProfile.id;
-            if (effectiveCv && !seen[k].cv_file) seen[k].cv_file = effectiveCv;
-            if (effectiveCover && !seen[k].cover_file) seen[k].cover_file = effectiveCover;
-            updatedCount++;
-          }
+        sourceJob.tailored_by_profile = {
+          ...sourceJob.tailored_by_profile,
+          [activeProfile.id]: { ...saved, status, ...(cv ? { cv_file: cv } : {}), ...(cover ? { cover_file: cover } : {}) },
+        };
+        if (sourceJob.profileId === activeProfile.id) {
+          sourceJob.status = status;
         }
-        if (updatedCount > 0) {
-          saveSeenJobs(seen);
-        }
-
-        profilesManager.updateActiveProfileTracker(jobId || targetDedup, {
-          status,
-          cvFile: effectiveCv,
-          coverFile: effectiveCover,
-          fitRating: String(statusAnalysis.overallScore)
-        });
+        saveSeenJobs(seen);
 
         return new Response(JSON.stringify({ success: true, status }), {
           headers: { "Content-Type": "application/json" }
@@ -3498,28 +3745,8 @@ serve({
         const seen = readSeenJobs();
 
         // Check if an existing entry for this URL / job already exists to avoid duplicate entries
-        const targetDedup = getJobDedupKey({ company: newJob.company, title: newJob.title, url: jobUrl.trim() });
-        const normComp = (newJob.company || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-        const normRole = (newJob.title || "").toLowerCase().replace(/[–—]/g, "-").replace(/[^a-z0-9]/g, "");
-
-        let existingKey: string | null = null;
-        for (const [k, v] of Object.entries(seen)) {
-          const vUrl = (v.url || "").trim();
-          if (vUrl && (vUrl === jobUrl.trim() || vUrl.split("?")[0] === jobUrl.trim().split("?")[0])) {
-            existingKey = k;
-            break;
-          }
-          if (getJobDedupKey(v) === targetDedup) {
-            existingKey = k;
-            break;
-          }
-          const vComp = (v.company || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-          const vRole = (v.title || "").toLowerCase().replace(/[–—]/g, "-").replace(/[^a-z0-9]/g, "");
-          if (normComp && normRole && vComp === normComp && vRole === normRole) {
-            existingKey = k;
-            break;
-          }
-        }
+        const targetUrl = postingUrl(newJob.url || jobUrl);
+        const existingKey = Object.keys(seen).find(key => postingUrl(seen[key].url) === targetUrl);
 
         let jobToReturn: any;
         if (existingKey) {
@@ -3697,12 +3924,20 @@ serve({
           return new Response(JSON.stringify({ success: false, error: "Source file not found" }), { status: 404 });
         }
         const targetFilename = body.filename || basename(fullSourcePath);
+        if (typeof targetFilename !== "string" || targetFilename !== basename(targetFilename) || /[\\/]/.test(targetFilename)) {
+          return Response.json({ success: false, error: "Invalid filename." }, { status: 400 });
+        }
         const downloadsDir = join(homedir(), "Downloads");
         if (!existsSync(downloadsDir)) {
           mkdirSync(downloadsDir, { recursive: true });
         }
         const targetPath = join(downloadsDir, targetFilename);
-        copyFileSync(fullSourcePath, targetPath);
+        try {
+          copyFileSync(fullSourcePath, targetPath, body.overwrite === false ? constants.COPYFILE_EXCL : 0);
+        } catch (error: any) {
+          if (error.code === "EEXIST") return Response.json({ success: false, error: "A file with this name already exists." }, { status: 409 });
+          throw error;
+        }
 
         // Optionally open the file or reveal it in the system file browser.
         if (body.open) {
@@ -3742,7 +3977,7 @@ serve({
         drafted: all.filter((j: any) => {
           const key = getJobDedupKey(j);
           const t = tracker[key] || tracker[`${j.company}_${j.title}`.toLowerCase()];
-          return (t && t.status === "drafted") || (j.profileId === activeProfile.id && j.status === "drafted");
+          return j.tailored_by_profile?.[activeProfile.id]?.status === "drafted" || (t && t.status === "drafted") || (j.profileId === activeProfile.id && j.status === "drafted");
         }).length,
         applied: Object.values(tracker).filter((t: any) => t.status === "applied").length,
         activeCandidate: activeProfile.name
@@ -3756,7 +3991,9 @@ serve({
     if (url.pathname === "/api/compile" && req.method === "POST") {
       try {
         const body = await req.json();
-        const { latexCode, filename = "document.pdf", kind = "cv" } = body;
+        const { latexCode, filename = "document.pdf", kind = "cv", profileId, jobId } = body;
+        const pdfProfile = profileId ? profilesManager.getProfile(profileId) : profilesManager.getActiveProfile();
+        if (!pdfProfile) return Response.json({ success: false, error: "Candidate profile not found." }, { status: 404 });
         
         if (!latexCode || typeof latexCode !== "string") {
           return new Response(JSON.stringify({ error: "Missing latexCode" }), { status: 400 });
@@ -3819,10 +4056,10 @@ serve({
               cleanLatex = cleanLatex.replace(conditionalFontBlock, fallback);
             }
           }
-          if (cleanLatex.includes("\\setmainfont") || cleanLatex.includes("fontspec")) {
+          if (!cleanLatex.includes(ATS_FONT_BLOCK) && (cleanLatex.includes("\\setmainfont") || cleanLatex.includes("fontspec"))) {
             cleanLatex = cleanLatex
-              .replace(/\\usepackage\{fontspec\}\s*\\setmainfont\{[^}]+\}/gi, "\\usepackage[scaled=0.92]{helvet}\\renewcommand{\\familydefault}{\\sfdefault}")
-              .replace(/\\setmainfont\{[^}]+\}/gi, "")
+              .replace(/\\usepackage\{fontspec\}\s*\\setmainfont\{[^}]+\}(?:\[[^\]]*\])?/gi, "\\usepackage[scaled=0.92]{helvet}\\renewcommand{\\familydefault}{\\sfdefault}")
+              .replace(/\\setmainfont\{[^}]+\}(?:\[[^\]]*\])?/gi, "")
               .replace(/\\usepackage\{fontspec\}/gi, "\\usepackage[scaled=0.92]{helvet}\\renewcommand{\\familydefault}{\\sfdefault}");
           }
           writeFileSync(texPath, cleanLatex, "utf-8");
@@ -3850,7 +4087,10 @@ serve({
           if (kind !== "cover") {
             try {
               const extractedText = await extractPdfTextBundled(new Uint8Array(readFileSync(pdfPath)));
-              atsValidation = validateATSResumeText(extractedText, latexCode, profilesManager.getActiveProfile());
+              const tailoring = typeof jobId === "string" ? readSeenJobs()[jobId]?.tailored_by_profile?.[pdfProfile.id] : undefined;
+              const instructions = [tailoring?.applied_global_instructions, tailoring?.applied_instructions ?? (tailoring?.is_deep_tailored ? tailoring.user_instructions : undefined),
+                ...(tailoring?.tailor_report?.interpretedInstructions || [])].filter(Boolean).join("\n");
+              atsValidation = validateATSResumeText(extractedText, latexCode, pdfProfile, instructions, tailoring?.tailor_report?.instructionChecks);
             } catch (error: any) {
               atsValidation = {
                 status: "unavailable",
@@ -3939,6 +4179,7 @@ function updateTracker(
   const finalFit = fit ? fit.toString() : (existing.fitRating || "90");
 
   const record = {
+    ...existing,
     status,
     cvFile: finalCv,
     coverFile: finalCover,
@@ -3965,6 +4206,7 @@ function updateTracker(
   }
 
   profilesManager.saveProfile(activeProfile);
+  if (listingScoped && !sourceUrl) return;
 
   const today = new Date().toISOString().split("T")[0];
   if (!existsSync(TRACKER_FILE)) {
@@ -3993,12 +4235,17 @@ function updateTracker(
       return (otherSlug && lineCv.includes(otherSlug)) || (otherName && otherName.length >= 3 && lineCv.includes(otherName));
     });
 
-    const matchesCandidate = !belongsToOther || lineCv.includes(candidateSlug) || (candidateNamePart && lineCv.includes(candidateNamePart));
+    const recordedProfile = cols[9]?.match(/\[(profile_[a-f0-9]{10})\]/)?.[1];
+    const matchesCandidate = recordedProfile ? recordedProfile === profileArtifactIdentity(activeProfile)
+      : listingScoped ? Boolean(lineCv && isProfileOwnerOfFile(cols[10], activeProfile, [activeProfile, ...otherProfiles]))
+      : !belongsToOther || lineCv.includes(candidateSlug) || (candidateNamePart && lineCv.includes(candidateNamePart));
 
-    if (cols.length >= 4 && normTrackComp === targetComp && normTrackRole === targetRole && matchesCandidate) {
+    const matchesListing = !listingScoped || postingUrl(cols[12] || "") === postingUrl(sourceUrl);
+    if (cols.length >= 4 && normTrackComp === targetComp && normTrackRole === targetRole && matchesCandidate && matchesListing) {
       found = true;
       cols[6] = status;
       if (fit) cols[8] = fit.toString();
+      if (!recordedProfile) cols[9] = ((cols[9] || "") + " [" + profileArtifactIdentity(activeProfile) + "]").trim();
       if (finalCv) cols[10] = finalCv;
       if (finalCover) cols[11] = finalCover;
       if (sourceUrl && !cols[12]) cols[12] = sourceUrl;
@@ -4020,7 +4267,7 @@ function updateTracker(
       status || "drafted",
       "",
       (fit || 0).toString(),
-      `Candidate: ${activeProfile.name}. Created by AI Job Search Studio. Review sponsorship and document evidence before submission.`,
+      "Candidate: " + activeProfile.name.replace(/[\r\n,]/g, " ") + ". [" + profileArtifactIdentity(activeProfile) + "] Created by AI Job Search Studio.",
       finalCv || "",
       finalCover || "",
       sourceUrl ? (sourceUrl.includes(",") ? `"${sourceUrl}"` : sourceUrl) : "",

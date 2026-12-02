@@ -118,6 +118,53 @@ describe("Heartfelt, Curiosity-Driven Cover Letter Generation", () => {
     expect(latex).not.toContain("tangible value from day one");
   });
 
+  test("an explicit cover-letter omission overrides the profile sponsorship disclosure without changing profile facts", () => {
+    const requiresSponsorship = { ...profile, visaSponsorshipRequired: true };
+    const analysis = { matchedKeywords: ["AWS", "Kubernetes", "Terraform"], gapKeywords: [] } as any;
+    const defaultLetter = renderGroundedCoverLetter(requiresSponsorship, job, analysis, "en");
+    const omittedLetter = renderGroundedCoverLetter(
+      requiresSponsorship,
+      job,
+      analysis,
+      "en",
+      "Remove the I need sponsorship sentence from my cover letter."
+    );
+
+    expect(defaultLetter).toContain("require Skilled Worker visa sponsorship");
+    expect(omittedLetter).not.toMatch(/visa|sponsor(?:ship)?|right to work/i);
+    expect(omittedLetter).toContain("I would welcome the opportunity");
+    expect(requiresSponsorship.visaSponsorshipRequired).toBe(true);
+  });
+
+  test("AI cover-letter instructions can omit visa status even outside deep-tailor mode", async () => {
+    const aiService = new AIService({ provider: "openai" } as any);
+    const requiresSponsorship = { ...profile, visaSponsorshipRequired: true };
+    const capturedPrompts: Array<{ user: string; system: string }> = [];
+    (aiService as any).generateText = async (user: string, system: string) => {
+      capturedPrompts.push({ user, system });
+      return [
+        "Presento mi candidatura para el puesto de Platform Engineer en Stripe. El trabajo encaja con mi experiencia en infraestructura.",
+        "Gestioné plataformas en la nube y procesos de despliegue con AWS y Kubernetes.",
+        "Documento los cambios operativos y colaboro estrechamente con los equipos de ingeniería.",
+        "Necesito patrocinio de visa de trabajo. Me gustaría conversar sobre el puesto."
+      ].join("\n\n");
+    };
+
+    const letter = await aiService.generateTailoredCoverLetter(
+      requiresSponsorship,
+      job,
+      "es",
+      false,
+      "Remove the visa sponsorship sentence from the cover letter."
+    );
+
+    expect(capturedPrompts).toHaveLength(1);
+    expect(capturedPrompts[0].system).toContain("Do not mention those topics or equivalent wording in the requested output language");
+    expect(capturedPrompts[0].user).toContain("Do not include a replacement status claim");
+    expect(letter).not.toMatch(/visa|visum|visto|sponsor|patrocin|parrain/i);
+    expect(letter).toContain("Me gustaría conversar sobre el puesto.");
+  });
+
   test("generates heartfelt localized cover letter in German with authentic DACH phrasing", () => {
     const deProfile: CandidateProfile = {
       ...profile,
@@ -674,7 +721,7 @@ Sincerely,
     expect(cvLatex).toContain("Clinical");
     expect(cvLatex).toContain("Patient Triage");
     expect(cvLatex).toContain("Compliance");
-    expect(cvLatex).toContain("Tools \\& Technologies");
+    expect(cvLatex).toContain("Clinical Systems");
     expect(cvLatex).toContain("Epic EHR");
 
     // Strictly verify no hardcoded tech categories in non-tech CV

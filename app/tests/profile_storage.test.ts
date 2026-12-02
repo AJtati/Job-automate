@@ -31,6 +31,50 @@ describe("uploaded resume persistence", () => {
     expect(stored.activeProfileId).toBe("jordan");
   });
 
+  test("persists profile-wide CV instructions and versions edited résumé facts", () => {
+    const root = mkdtempSync(join(tmpdir(), "profile-resume-instructions-test-"));
+    roots.push(root);
+    const manager = new ProfilesManager(root);
+    const initial: CandidateProfile = {
+      id: "candidate-instructions", name: "Taylor Example", headline: "Cloud Engineer", email: "taylor@example.com", phone: "", location: "Leeds", postcode: "", linkedin: "", github: "", visaSponsorshipRequired: false,
+      targetRoles: ["Cloud Engineer"], targetLocations: ["Leeds"], preferredRadiusMiles: 30, minSalary: 0,
+      skills: { cloud: ["AWS"], languages: [], tools: [] }, experience: [],
+      education: [{ degree: "B.Tech in Computer Science", institution: "Example University", startDate: "2012", endDate: "2016" }],
+      certifications: [], profileVersion: 1
+    };
+    manager.saveProfile(initial);
+    const edited = manager.saveProfile({
+      ...manager.getProfile(initial.id)!,
+      education: [{ ...initial.education[0], degree: "B.Tech in Electrical and Electronics Engineering" }],
+      globalResumeInstructions: "Use a concise summary and British English."
+    });
+
+    expect(edited.education[0].degree).toBe("B.Tech in Electrical and Electronics Engineering");
+    expect(edited.globalResumeInstructions).toBe("Use a concise summary and British English.");
+    expect(edited.profileVersion).toBe(2);
+    const reloaded = new ProfilesManager(root).getProfile(initial.id)!;
+    expect(reloaded.education[0].degree).toBe("B.Tech in Electrical and Electronics Engineering");
+    expect(reloaded.globalResumeInstructions).toBe("Use a concise summary and British English.");
+    expect(reloaded.profileVersion).toBe(2);
+
+    manager.saveProfile({
+      ...edited,
+      tracker: { "posting-a": { status: "applied" } },
+      scenarioHistory: ["Edited posting A"],
+      headerPreferences: { customLocationText: "Leeds or remote" },
+    });
+    const { tracker, scenarioHistory, globalResumeInstructions, ...form } = manager.getProfile(initial.id)!;
+    const fromEditor = manager.saveProfile({ ...form, headerPreferences: { showPhone: false } });
+    expect(fromEditor.tracker).toEqual(tracker);
+    expect(fromEditor.scenarioHistory).toEqual(scenarioHistory);
+    expect(fromEditor.globalResumeInstructions).toBe(globalResumeInstructions);
+    expect(fromEditor.headerPreferences).toEqual({ customLocationText: "Leeds or remote", showPhone: false });
+    const cleared = manager.saveProfile({ ...fromEditor, globalResumeInstructions: "", education: [] });
+    expect(cleared.globalResumeInstructions).toBe("");
+    expect(cleared.education).toEqual([]);
+    expect(cleared.tracker).toEqual(tracker);
+  });
+
   test("seeds an empty data directory from the installed app profile template", () => {
     const appRoot = mkdtempSync(join(tmpdir(), "profile-app-seed-test-"));
     const dataRoot = mkdtempSync(join(tmpdir(), "profile-data-seed-test-"));
@@ -100,13 +144,15 @@ describe("uploaded resume persistence", () => {
     const devopsProfile: CandidateProfile = {
       id: "devops-candidate", name: "Alex Taylor", headline: "DevOps Engineer", email: "alex@example.com", phone: "", location: "Leeds", postcode: "LS1", linkedin: "", github: "", visaSponsorshipRequired: true,
       targetRoles: ["Lead DevOps Engineer", "Platform Engineer"], targetLocations: ["Remote", "Leeds"], preferredRadiusMiles: 50, minSalary: 60000,
-      skills: { cloud: ["AWS"], devops: ["Kubernetes", "Terraform"], languages: ["Python"], tools: [] }, experience: [], education: [], certifications: [], profileVersion: 1
+      skills: { cloud: ["AWS"], devops: ["Kubernetes", "Terraform"], languages: ["Python"], tools: [] }, experience: [], education: [], certifications: [], profileVersion: 1,
+      globalResumeInstructions: "Use a concise cloud engineering summary."
     };
 
     const dynamicsProfile: CandidateProfile = {
       id: "dynamics-candidate", name: "Jordan Patel", headline: "Senior Dynamics Developer", email: "jordan@example.com", phone: "", location: "Manchester", postcode: "M1", linkedin: "", github: "", visaSponsorshipRequired: false,
       targetRoles: ["Senior Dynamics Developer", "Power Platform Developer"], targetLocations: ["Remote", "Manchester"], preferredRadiusMiles: 50, minSalary: 65000,
-      skills: { cloud: ["Azure"], devops: [], languages: ["C#", ".NET"], tools: ["Dynamics 365", "Power Apps"] }, experience: [], education: [], certifications: [], profileVersion: 1
+      skills: { cloud: ["Azure"], devops: [], languages: ["C#", ".NET"], tools: ["Dynamics 365", "Power Apps"] }, experience: [], education: [], certifications: [], profileVersion: 1,
+      globalResumeInstructions: "Use a concise Dynamics summary."
     };
 
     manager.saveProfile(devopsProfile);
@@ -125,6 +171,8 @@ describe("uploaded resume persistence", () => {
     expect(p2?.name).toBe("Jordan Patel");
     expect(p2?.location).toBe("Manchester");
     expect(p2?.headline).toBe("Senior Dynamics Developer");
+    expect(p1?.globalResumeInstructions).toBe("Use a concise cloud engineering summary.");
+    expect(p2?.globalResumeInstructions).toBe("Use a concise Dynamics summary.");
   });
 
   test("scales to arbitrary N profiles with strictly isolated trackers, locations, and roles", () => {

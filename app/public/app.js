@@ -84,6 +84,7 @@ let allProfiles = [];
 let activeProfile = null;
 let selectedResumeFile = null;
 let pendingModalProfileData = null;
+let profileAutofillRequest = 0;
 
 // AI Config State
 let aiConfig = null;
@@ -532,6 +533,8 @@ function setupEventListeners() {
   const txtCustomInstructions = document.getElementById("txtCustomInstructions");
   const btnClearCustomInstructions = document.getElementById("btnClearCustomInstructions");
   const btnSaveAndTailorInstructions = document.getElementById("btnSaveAndTailorInstructions");
+  const btnSaveCustomInstructions = document.getElementById("btnSaveCustomInstructions");
+  let instructionTarget = null;
 
   window.openCustomInstructionsModal = () => {
     if (!selectedJob) {
@@ -539,6 +542,7 @@ function setupEventListeners() {
       return;
     }
     const targetCo = document.getElementById("instructionTargetCompany");
+    instructionTarget = { jobId: selectedJob.id, profileId: activeProfile?.id };
     if (targetCo) targetCo.textContent = `${selectedJob.title} at ${selectedJob.company}`;
     if (txtCustomInstructions) {
       txtCustomInstructions.value = selectedJob.user_instructions || "";
@@ -548,6 +552,7 @@ function setupEventListeners() {
   };
 
   const closeCustomInstructionsModal = () => {
+    instructionTarget = null;
     if (customInstructionsModal) customInstructionsModal.style.display = "none";
   };
 
@@ -557,14 +562,6 @@ function setupEventListeners() {
 
   btnClearCustomInstructions?.addEventListener("click", () => {
     if (txtCustomInstructions) txtCustomInstructions.value = "";
-    if (selectedJob) selectedJob.user_instructions = "";
-    showToast("Instructions cleared for this role.");
-    if (btnCustomInstructions) {
-      btnCustomInstructions.style.borderColor = "";
-      btnCustomInstructions.style.color = "";
-      const lbl = document.getElementById("customInstructionsLabel");
-      if (lbl) lbl.textContent = "AI Instructions";
-    }
   });
 
   const appendSuggestion = (text) => {
@@ -583,18 +580,83 @@ function setupEventListeners() {
   document.getElementById("chipReliability")?.addEventListener("click", () => appendSuggestion("Emphasize incident response, production on-call reliability, and observability telemetry."));
   document.getElementById("chipOmitMobile")?.addEventListener("click", () => appendSuggestion("Remove mentions of mobile and desktop app development from the summary."));
 
-  btnSaveAndTailorInstructions?.addEventListener("click", () => {
-    if (!selectedJob) return;
+  const saveInstructions = async (tailor) => {
+    const target = instructionTarget;
+    if (!target) return;
     const instructions = txtCustomInstructions ? txtCustomInstructions.value.trim() : "";
-    selectedJob.user_instructions = instructions;
-    closeCustomInstructionsModal();
-    if (btnCustomInstructions) {
-      btnCustomInstructions.style.borderColor = instructions ? "var(--apple-blue)" : "";
-      btnCustomInstructions.style.color = instructions ? "var(--apple-blue)" : "";
-      const lbl = document.getElementById("customInstructionsLabel");
-      if (lbl) lbl.textContent = instructions ? "AI Instructions (Active)" : "AI Instructions";
+    btnSaveAndTailorInstructions.disabled = btnSaveCustomInstructions.disabled = true;
+    try {
+      const response = await fetch("/api/jobs/instructions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...target, instructions }),
+      });
+      const result = await response.json();
+      if (!result.success) throw new Error(result.error || "Could not save instructions.");
+      const job = (profileJobsCache[target.profileId] || []).find(item => item.id === target.jobId);
+      if (job) job.user_instructions = result.user_instructions;
+      const sameSelection = activeProfile?.id === target.profileId && selectedJob?.id === target.jobId;
+      if (sameSelection) {
+        selectedJob.user_instructions = result.user_instructions;
+        updateInstructionsButton(selectedJob);
+      }
+      if (instructionTarget === target) closeCustomInstructionsModal();
+      if (tailor && sameSelection && !isTailoringActive) tailorCurrentJob(true, true);
+      else showToast(instructions ? "Instructions saved for this posting." : "Instructions cleared for this posting.");
+    } catch (err) {
+      showToast(err.message || "Could not save instructions.");
+    } finally {
+      btnSaveAndTailorInstructions.disabled = btnSaveCustomInstructions.disabled = false;
     }
-    tailorCurrentJob(true, instructions);
+  };
+  btnSaveCustomInstructions?.addEventListener("click", () => saveInstructions(false));
+  btnSaveAndTailorInstructions?.addEventListener("click", () => saveInstructions(true));
+
+  // Policy Bypass Decision Modal
+  const policyDecisionModal = document.getElementById("policyDecisionModal");
+  const btnClosePolicyDecisionModal = document.getElementById("btnClosePolicyDecisionModal");
+  const btnCancelPolicyDecision = document.getElementById("btnCancelPolicyDecision");
+  const btnApplyPolicyDecision = document.getElementById("btnApplyPolicyDecision");
+  const policyDecisionTitle = document.getElementById("policyDecisionTitle");
+  const policyDecisionMessage = document.getElementById("policyDecisionMessage");
+  const policyDecisionReasons = document.getElementById("policyDecisionReasons");
+  const policyDecisionAtsNote = document.getElementById("policyDecisionAtsNote");
+  let pendingPolicyDecision = null;
+
+  window.openPolicyDecisionModal = (decision) => {
+    pendingPolicyDecision = decision;
+    if (policyDecisionTitle) {
+      policyDecisionTitle.textContent = decision?.title || "⚠️ Authoring Policy Confirmation";
+    }
+    if (policyDecisionMessage) {
+      policyDecisionMessage.textContent = decision?.message || "Your instructions require bypassing strict authoring policy.";
+    }
+    if (policyDecisionReasons) {
+      const reasons = Array.isArray(decision?.reasons) ? decision.reasons.filter(Boolean) : [];
+      policyDecisionReasons.innerHTML = reasons.map(r => `<li>${escapeHtml(r)}</li>`).join("");
+      policyDecisionReasons.style.display = reasons.length ? "block" : "none";
+    }
+    if (policyDecisionAtsNote) {
+      policyDecisionAtsNote.textContent = decision?.atsNotice || "PDF styling, ATS-friendly single-column layout, and text parsing checks remain enforced.";
+    }
+    if (policyDecisionModal) policyDecisionModal.style.display = "flex";
+  };
+
+  const closePolicyDecisionModal = (cancelled = false) => {
+    pendingPolicyDecision = null;
+    if (policyDecisionModal) policyDecisionModal.style.display = "none";
+    if (cancelled) showToast("Kept existing CV with strict authoring policy.");
+  };
+
+  btnClosePolicyDecisionModal?.addEventListener("click", () => closePolicyDecisionModal(true));
+  btnCancelPolicyDecision?.addEventListener("click", () => closePolicyDecisionModal(true));
+  btnApplyPolicyDecision?.addEventListener("click", () => {
+    const decision = pendingPolicyDecision;
+    closePolicyDecisionModal(false);
+    if (!decision) return;
+    if (selectedJob?.id === decision.jobId && activeProfile?.id === decision.profileId && !isTailoringActive) {
+      tailorCurrentJob(true, Boolean(decision.isDeepTailor), true);
+    }
   });
 
   btnSubmitImportJob?.addEventListener("click", async () => {
@@ -706,18 +768,8 @@ function setupEventListeners() {
   });
 
   // Tailor action
-  btnTailor.addEventListener("click", tailorCurrentJob);
-  document.getElementById("btnToggleDeepTailor")?.addEventListener("click", () => {
-    const chk = document.getElementById("chkDeepTailor");
-    const nextState = !chk?.checked;
-    syncDeepTailorBtnState(nextState);
-    updateTailorBtnLabel();
-  });
-  document.getElementById("chkDeepTailor")?.addEventListener("change", () => {
-    const chk = document.getElementById("chkDeepTailor");
-    syncDeepTailorBtnState(chk?.checked);
-    updateTailorBtnLabel();
-  });
+  btnTailor.addEventListener("click", () => tailorCurrentJob(true, false));
+  document.getElementById("btnDeepTailor")?.addEventListener("click", () => tailorCurrentJob(true, true));
 
   // Mark applied
   btnMarkApplied.addEventListener("click", markCurrentJobApplied);
@@ -772,6 +824,13 @@ function setupEventListeners() {
   btnCloseProfileModal.addEventListener("click", () => profileModal.style.display = "none");
   btnCancelProfileModal.addEventListener("click", () => profileModal.style.display = "none");
   profileForm.addEventListener("submit", handleSaveProfileForm);
+  document.querySelectorAll("[data-add-profile-record]").forEach(button => {
+    button.addEventListener("click", () => addProfileEditorRecord(button.dataset.addProfileRecord));
+  });
+  document.addEventListener("click", (event) => {
+    const removeButton = event.target.closest("[data-remove-profile-record]");
+    if (removeButton) removeButton.closest(".profile-record-card")?.remove();
+  });
 
   // Import Resume modal triggers
   btnOpenImportResumeModal.addEventListener("click", () => {
@@ -1488,6 +1547,8 @@ function groupManualSkills(rawSkills, baseSkills) {
 
 async function handleProfileModalAutofill(file) {
   if (!file) return;
+  const request = ++profileAutofillRequest;
+  const profileId = document.getElementById("formProfileId").value;
   const statusEl = document.getElementById("profileModalAutofillStatus");
   const primaryText = document.getElementById("profileDropzonePrimaryText");
   const icon = document.getElementById("profileDropzoneIcon");
@@ -1509,12 +1570,14 @@ async function handleProfileModalAutofill(file) {
     const formData = new FormData();
     formData.append("file", file);
     formData.append("previewOnly", "true");
+    if (profileId) formData.append("targetProfileId", profileId);
 
     const res = await fetch("/api/profiles/parse-resume", {
       method: "POST",
       body: formData
     });
     const data = await res.json();
+    if (request !== profileAutofillRequest || profileModal.style.display === "none") return;
     if (data.success && data.profile) {
       const p = data.profile;
       pendingModalProfileData = p;
@@ -1529,6 +1592,8 @@ async function handleProfileModalAutofill(file) {
       if (p.linkedin) document.getElementById("formLinkedin").value = p.linkedin;
       if (p.github) document.getElementById("formGithub").value = p.github;
       if (p.portfolio && document.getElementById("formPortfolio")) document.getElementById("formPortfolio").value = p.portfolio;
+      document.getElementById("formSummary").value = p.summary || "";
+      document.getElementById("formSpokenLanguages").value = (p.spokenLanguages || []).join(", ");
       if (p.preferredRadiusMiles) document.getElementById("formRadius").value = p.preferredRadiusMiles;
       if (typeof p.minSalary === "number") document.getElementById("formMinSalary").value = p.minSalary;
       if (typeof p.visaSponsorshipRequired === "boolean") document.getElementById("formVisaRequired").checked = p.visaSponsorshipRequired;
@@ -1542,6 +1607,7 @@ async function handleProfileModalAutofill(file) {
 
       const allSkills = extractAllSkillsFlat(p.skills, p.keywords);
       if (allSkills.length) document.getElementById("formSkills").value = allSkills.join(", ");
+      renderProfileEditorRecords(p);
 
       if (statusEl) {
         statusEl.innerHTML = `<span style="color: var(--apple-green); font-weight: 600;">✅ Auto-filled all fields with AI from ${escapeHtml(file.name)}!</span> <span style="color: var(--text-secondary); margin-left: 6px;">Review or customize any field below before saving.</span>`;
@@ -1555,19 +1621,123 @@ async function handleProfileModalAutofill(file) {
       showToast(data.error || "Failed to parse resume");
     }
   } catch (err) {
+    if (request !== profileAutofillRequest || profileModal.style.display === "none") return;
     console.error("Auto-fill error:", err);
     if (statusEl) {
       statusEl.innerHTML = `<span style="color: var(--apple-red); font-weight: 500;">⚠️ Error parsing resume</span>`;
     }
     showToast("Error during AI auto-fill");
   } finally {
-    if (spinner) spinner.style.display = "none";
-    if (btnText) btnText.textContent = "✨ Auto-Fill with AI";
-    if (btn) btn.disabled = false;
+    if (request === profileAutofillRequest) resetProfileAutofillButton();
   }
 }
 
+function resetProfileAutofillButton() {
+  const spinner = document.getElementById("profileAutoFillBtnSpinner");
+  const text = document.getElementById("profileAutoFillBtnText");
+  const button = document.getElementById("btnProfileModalAutoFill");
+  if (spinner) spinner.style.display = "none";
+  if (text) text.textContent = "✨ Auto-Fill with AI";
+  if (button) button.disabled = false;
+}
+
+const profileRecordEditorFields = {
+  experience: {
+    container: "experienceEditorList", heading: "Position",
+    fields: [
+      { key: "role", label: "Job title", placeholder: "Cloud Engineer" },
+      { key: "company", label: "Employer", placeholder: "Company name" },
+      { key: "location", label: "Location", placeholder: "City, Country" },
+      { key: "startDate", label: "Start date", placeholder: "Jan 2021" },
+      { key: "endDate", label: "End date", placeholder: "Present" },
+      { key: "bullets", label: "Responsibilities (one per line)", type: "textarea", span: true, placeholder: "Describe work you actually did, one point per line." },
+    ]
+  },
+  education: {
+    container: "educationEditorList", heading: "Education",
+    fields: [
+      { key: "degree", label: "Degree or qualification", placeholder: "B.Tech in Electrical and Electronics Engineering" },
+      { key: "institution", label: "Institution", placeholder: "University or college" },
+      { key: "location", label: "Location", placeholder: "City, Country" },
+      { key: "startDate", label: "Start date", placeholder: "Aug 2012" },
+      { key: "endDate", label: "End date", placeholder: "May 2016" },
+      { key: "details", label: "Additional details", type: "textarea", span: true, placeholder: "Optional course or thesis details" },
+    ]
+  },
+  certification: {
+    container: "certificationEditorList", heading: "Certification",
+    fields: [
+      { key: "name", label: "Certificate", placeholder: "Certification name" },
+      { key: "issuer", label: "Issuing organisation", placeholder: "Issuer" },
+      { key: "year", label: "Year", placeholder: "2025", span: true },
+    ]
+  },
+  project: {
+    container: "projectEditorList", heading: "Project",
+    fields: [
+      { key: "name", label: "Project name", placeholder: "Project name" },
+      { key: "tools", label: "Tools and technologies", placeholder: "AWS, Terraform, Python" },
+      { key: "category", label: "Category", placeholder: "Cloud platform" },
+      { key: "bullets", label: "Work or outcomes (one per line)", type: "textarea", span: true, placeholder: "Describe the work, one point per line." },
+    ]
+  }
+};
+
+function profileRecordCardHtml(kind, item = {}) {
+  const config = profileRecordEditorFields[kind];
+  if (!config) return "";
+  const fields = config.fields.map(field => {
+    const value = field.key === "bullets"
+      ? (Array.isArray(item[field.key]) ? item[field.key].join("\n") : (item[field.key] || ""))
+      : (item[field.key] || "");
+    const control = field.type === "textarea"
+      ? `<textarea rows="3" data-field="${field.key}" placeholder="${escapeHtml(field.placeholder || "")}">${escapeHtml(value)}</textarea>`
+      : `<input type="text" data-field="${field.key}" value="${escapeHtml(value)}" placeholder="${escapeHtml(field.placeholder || "")}" />`;
+    return `<div class="form-group${field.span ? " profile-record-span" : ""}"><label>${escapeHtml(field.label)}</label>${control}</div>`;
+  }).join("");
+  return `<div class="profile-record-card" data-record-kind="${kind}">
+    <div class="profile-record-card-heading"><span>${config.heading}</span><button type="button" class="profile-record-remove" data-remove-profile-record aria-label="Remove ${config.heading.toLowerCase()}">Remove</button></div>
+    <div class="profile-record-grid">${fields}</div>
+  </div>`;
+}
+
+function renderProfileEditorRecords(profile = {}) {
+  for (const [kind, config] of Object.entries(profileRecordEditorFields)) {
+    const list = document.getElementById(config.container);
+    if (!list) continue;
+    const profileKey = kind === "certification" ? "certifications" : kind === "project" ? "projects" : kind;
+    const records = Array.isArray(profile[profileKey]) ? profile[profileKey] : [];
+    list.innerHTML = records.map(item => profileRecordCardHtml(kind, item)).join("");
+  }
+}
+
+function addProfileEditorRecord(kind) {
+  const config = profileRecordEditorFields[kind];
+  const list = config && document.getElementById(config.container);
+  if (list) list.insertAdjacentHTML("beforeend", profileRecordCardHtml(kind));
+  list?.lastElementChild?.querySelector("input, textarea")?.focus();
+}
+
+function readProfileEditorRecords(kind) {
+  const config = profileRecordEditorFields[kind];
+  const list = config && document.getElementById(config.container);
+  if (!list) return [];
+  return Array.from(list.querySelectorAll(".profile-record-card")).map(card => {
+    const record = {};
+    for (const field of config.fields) {
+      const input = card.querySelector(`[data-field="${field.key}"]`);
+      if (!input) continue;
+      record[field.key] = field.key === "bullets"
+        ? input.value.split(/\r?\n/).map(item => item.trim()).filter(Boolean)
+        : input.value.trim();
+    }
+    return record;
+  }).filter(record => Object.values(record).some(value => Array.isArray(value) ? value.length : Boolean(value)));
+}
+
 function openProfileModal(profileToEdit) {
+  profileAutofillRequest++;
+  resetProfileAutofillButton();
   pendingModalProfileData = null;
   const statusEl = document.getElementById("profileModalAutofillStatus");
   if (statusEl) {
@@ -1601,6 +1771,9 @@ function openProfileModal(profileToEdit) {
       document.getElementById("formExcludeSecurityClearance").checked = Boolean(profileToEdit.excludeSecurityClearance);
     }
     document.getElementById("formEnableDeepTailor").checked = Boolean(profileToEdit.enableDeepTailor);
+    document.getElementById("formSummary").value = profileToEdit.summary || "";
+    document.getElementById("formSpokenLanguages").value = (profileToEdit.spokenLanguages || []).join(", ");
+    document.getElementById("formGlobalResumeInstructions").value = profileToEdit.globalResumeInstructions || "";
     document.getElementById("formTargetRoles").value = (profileToEdit.targetRoles || []).join(", ");
     document.getElementById("formTargetLocations").value = (profileToEdit.targetLocations || []).join(", ");
 
@@ -1626,6 +1799,9 @@ function openProfileModal(profileToEdit) {
     document.getElementById("formVisaRequired").checked = true;
     if (document.getElementById("formExcludeSecurityClearance")) document.getElementById("formExcludeSecurityClearance").checked = false;
     document.getElementById("formEnableDeepTailor").checked = false;
+    document.getElementById("formSummary").value = "";
+    document.getElementById("formSpokenLanguages").value = "";
+    document.getElementById("formGlobalResumeInstructions").value = "";
     if (document.getElementById("formHeaderShowLocation")) document.getElementById("formHeaderShowLocation").checked = true;
     if (document.getElementById("formHeaderShowPhone")) document.getElementById("formHeaderShowPhone").checked = true;
     if (document.getElementById("formHeaderShowEmail")) document.getElementById("formHeaderShowEmail").checked = true;
@@ -1634,6 +1810,7 @@ function openProfileModal(profileToEdit) {
     if (document.getElementById("formHeaderShowPortfolio")) document.getElementById("formHeaderShowPortfolio").checked = true;
     if (document.getElementById("formHeaderRelocationNote")) document.getElementById("formHeaderRelocationNote").value = "";
   }
+  renderProfileEditorRecords(profileToEdit || {});
   profileModal.style.display = "flex";
 }
 
@@ -1658,6 +1835,10 @@ async function handleSaveProfileForm(e) {
   const targetRoles = document.getElementById("formTargetRoles").value.split(",").map(s => s.trim()).filter(Boolean);
   const targetLocations = document.getElementById("formTargetLocations").value.split(",").map(s => s.trim()).filter(Boolean);
   const rawSkills = splitSkillsList(document.getElementById("formSkills").value);
+  const experience = readProfileEditorRecords("experience");
+  const education = readProfileEditorRecords("education");
+  const certifications = readProfileEditorRecords("certification");
+  const projects = readProfileEditorRecords("project");
 
   // If country was not explicitly specified, derive it from the location and postcode provided:
   if (!country && (location || postcode || targetLocations.length)) {
@@ -1714,25 +1895,19 @@ async function handleSaveProfileForm(e) {
     visaSponsorshipRequired,
     excludeSecurityClearance: Boolean(document.getElementById("formExcludeSecurityClearance")?.checked),
     enableDeepTailor: Boolean(document.getElementById("formEnableDeepTailor")?.checked),
+    globalResumeInstructions: document.getElementById("formGlobalResumeInstructions").value.trim(),
     targetRoles: targetRoles.length > 0 ? targetRoles : [headline],
     targetLocations: targetLocations.length > 0 ? targetLocations : ["Remote", location],
     skills: finalSkills,
     keywords: [],
-    experience: (pendingModalProfileData?.experience && pendingModalProfileData.experience.length > 0)
-      ? pendingModalProfileData.experience
-      : (existing?.experience || []),
-    education: (pendingModalProfileData?.education && pendingModalProfileData.education.length > 0)
-      ? pendingModalProfileData.education
-      : (existing?.education || []),
-    certifications: (pendingModalProfileData?.certifications && pendingModalProfileData.certifications.length > 0)
-      ? pendingModalProfileData.certifications
-      : (existing?.certifications || []),
-    projects: (pendingModalProfileData?.projects && pendingModalProfileData.projects.length > 0)
-      ? pendingModalProfileData.projects
-      : (existing?.projects || []),
-    latexBackbone: pendingModalProfileData?.latexBackbone || existing?.latexBackbone,
+    experience,
+    education,
+    certifications,
+    projects,
+    latexBackbone: existing?.latexBackbone || pendingModalProfileData?.latexBackbone,
     sourceResume: pendingModalProfileData?.sourceResume || existing?.sourceResume,
-    summary: pendingModalProfileData?.summary || existing?.summary || "",
+    summary: document.getElementById("formSummary").value.trim(),
+    spokenLanguages: document.getElementById("formSpokenLanguages").value.split(",").map(item => item.trim()).filter(Boolean),
   };
 
   try {
@@ -1748,6 +1923,8 @@ async function handleSaveProfileForm(e) {
       showToast(`Saved profile for ${name}`);
       await fetchProfiles();
       await switchActiveProfile(data.profile.id);
+    } else {
+      showToast(data.error || "Could not save the profile.");
     }
   } catch (err) {
     showToast("Error saving profile");
@@ -1903,25 +2080,33 @@ async function handleImportResume() {
 
 async function runScenarioPrompt() {
   const prompt = scenarioInput.value.trim();
-  if (!prompt) return;
+  if (!prompt || btnScenarioRun.disabled) return;
+  const job = selectedJob;
+  const profileId = activeProfile?.id;
+  const startingInstructions = job?.user_instructions;
+  const sameProfile = () => activeProfile?.id === profileId;
 
   btnScenarioRun.disabled = true;
   scenarioSpinner.style.display = "inline-block";
   scenarioBtnText.textContent = "AI Processing...";
-  if (scenarioStatus) scenarioStatus.textContent = selectedJob ? `Working on ${selectedJob.title}…` : "Interpreting command…";
+  if (scenarioStatus) scenarioStatus.textContent = job ? `Working on ${job.title}…` : "Interpreting command…";
 
   try {
     const res = await fetch("/api/ai/scenario", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt, jobId: selectedJob?.id || null, currentTab })
+      body: JSON.stringify({ prompt, jobId: job?.id || null, profileId, currentTab })
     });
     const data = await res.json();
     if (data.success) {
-      scenarioInput.value = "";
+      if (scenarioInput.value.trim() === prompt) scenarioInput.value = "";
       if (data.action === "scrape_and_tailor" && data.job) {
-        await fetchProfiles();
+        if (!sameProfile()) {
+          showToast(data.explanation);
+          return;
+        }
         await fetchJobs();
+        if (!sameProfile()) return;
         currentFilter = "imported";
         document.querySelectorAll(".nav-item").forEach(i => i.classList.remove("active"));
         const importedNav = document.querySelector('.nav-item[data-filter="imported"]');
@@ -1930,8 +2115,9 @@ async function runScenarioPrompt() {
         const targetJob = allJobs.find(j => j.id === data.job.id) || data.job;
         selectJob(targetJob);
         showToast(data.explanation);
-        await tailorCurrentJob();
+        await tailorCurrentJob(true, Boolean(activeProfile?.enableDeepTailor));
       } else if (data.action === "search_jobs") {
+        if (!sameProfile()) return;
         scenarioFeedFilters = data.feedFilters || {};
         searchInput.value = scenarioFeedFilters.query || "";
         currentFilter = scenarioFeedFilters.sponsorshipMode === "explicit" ? "sponsorship_explicit"
@@ -1945,26 +2131,57 @@ async function runScenarioPrompt() {
         });
         const searchData = await searchRes.json();
         if (!searchRes.ok || !searchData.success) throw new Error(searchData.error || "Live search failed");
+        if (!sameProfile()) return;
         renderSourceStatus(searchData);
         await fetchJobs();
         renderJobs();
         showToast(`${data.explanation} ${searchData.addedCount || 0} new roles added.`);
         if (scenarioStatus) scenarioStatus.textContent = `Search complete · ${searchData.addedCount || 0} new roles`;
       } else if (data.action === "edit_application") {
-        selectedJob.status = data.status || "drafted";
-        selectedJob.cv_file = data.cvPath || selectedJob.cv_file;
-        selectedJob.cover_file = data.coverPath || selectedJob.cover_file;
-        selectedJob.analysis = data.analysis || selectedJob.analysis;
-        selectedJob.fit_score = data.fit_score ?? selectedJob.fit_score;
-        if (data.tailored_score) selectedJob.tailored_score = data.tailored_score;
-        if (data.baseline_score) selectedJob.baseline_score = data.baseline_score;
-        data.jobId = selectedJob.id;
-      activeTailoredData = data;
-        renderJobs();
-        renderStudioTabContent();
-        showToast(data.explanation);
-        if (scenarioStatus) scenarioStatus.textContent = "Open application updated from stored evidence";
+        if (!job || (data.jobId && data.jobId !== job.id) || (data.profileId && data.profileId !== profileId)) return;
+        const jobs = profileJobsCache[profileId] || (sameProfile() ? allJobs : []);
+        const savedJob = jobs.find(item => item.id === job.id) || job;
+        const updatedFields = {
+          status: data.status ?? savedJob.status,
+          cv_file: data.cvPath ?? savedJob.cv_file,
+          cover_file: data.coverPath ?? savedJob.cover_file,
+          cv_english_file: data.cvEnglishPath ?? savedJob.cv_english_file,
+          cover_english_file: data.coverEnglishPath ?? savedJob.cover_english_file,
+          resume_language: data.language ?? savedJob.resume_language,
+          resume_language_name: data.languageName ?? savedJob.resume_language_name,
+          analysis: data.analysis ?? savedJob.analysis,
+          baseline_analysis: data.baselineAnalysis ?? savedJob.baseline_analysis,
+          fit_score: data.fit_score ?? savedJob.fit_score,
+          tailored_score: data.tailored_score ?? savedJob.tailored_score,
+          baseline_score: data.baseline_score ?? savedJob.baseline_score,
+          base_cv_score: data.base_cv_score ?? savedJob.base_cv_score,
+          ats_score_check: data.ats_score_check,
+          tailor_report: data.tailorReport ?? savedJob.tailor_report,
+          is_deep_tailored: data.is_deep_tailored ?? savedJob.is_deep_tailored,
+          ignored: data.status === undefined ? savedJob.ignored : data.status === "ignored",
+        };
+        if (typeof data.user_instructions === "string" && savedJob.user_instructions === startingInstructions) {
+          updatedFields.user_instructions = data.user_instructions;
+        }
+        Object.assign(savedJob, updatedFields);
+        if (sameProfile()) {
+          renderJobs();
+          updateBadgeCounts();
+          if (selectedJob?.id === job.id) {
+            Object.assign(selectedJob, updatedFields);
+            activeTailoredData = { ...data, jobId: job.id, profileId };
+            updateInstructionsButton(selectedJob);
+            updateApplicationStatusControls(selectedJob);
+            renderStudioTabContent();
+          }
+        }
+        showToast(sameProfile() && selectedJob?.id === job.id ? data.explanation : `Updated the application for ${job.title} at ${job.company}.`);
+        if (scenarioStatus) scenarioStatus.textContent = "Application updated";
       } else {
+        if (!sameProfile()) {
+          showToast(data.explanation);
+          return;
+        }
         scenarioFeedFilters = data.feedFilters || {};
         if (scenarioFeedFilters.query) searchInput.value = scenarioFeedFilters.query;
         showToast(data.explanation);
@@ -2467,9 +2684,11 @@ async function handleAutoSelectBestModel() {
 
 async function fetchJobs(silent = false) {
   try {
-    const profileParam = activeProfile?.id ? `?profileId=${encodeURIComponent(activeProfile.id)}` : "";
+    const profileId = activeProfile?.id;
+    const profileParam = profileId ? `?profileId=${encodeURIComponent(profileId)}` : "";
     const res = await fetch(`/api/jobs${profileParam}`);
     const data = await res.json();
+    if (activeProfile?.id !== profileId) return;
     allJobs = (data.jobs || []).map(j => { normalizeJobDisplay(j); return j; });
     if (activeProfile?.id) {
       profileJobsCache[activeProfile.id] = allJobs;
@@ -2480,7 +2699,7 @@ async function fetchJobs(silent = false) {
 
     // Keep selected job or select first
     if (selectedJob) {
-      const match = allJobs.find(j => j.id === selectedJob.id) || allJobs.find(j => j.company === selectedJob.company && j.title === selectedJob.title);
+      const match = allJobs.find(j => j.id === selectedJob.id);
       if (match) {
         selectedJob = match;
         if (!silent) selectJob(match);
@@ -3095,9 +3314,9 @@ function renderJobs() {
       : isJobSpy
       ? `<span class="meta-pill pill-jobspy" style="color: #c084fc; border-color: rgba(192,132,252,0.35); font-weight: 600;">🕵️ ${escapeHtml(job.source || job.sourceLabel || "JobSpy")}</span>`
       : `<span class="meta-pill" style="color: #93c5fd; border-color: rgba(147,197,253,0.3); font-weight: 500;">${escapeHtml(portalNames[job.portal] || job.portal || "Source")}</span>`;
-    const isTailored = Boolean(job.tailored_score && job.baseline_score && job.tailored_score !== job.baseline_score);
+    const isTailored = hasTailoredCvScore(job);
     const scoreLabel = isTailored
-      ? `<span style="font-size: 11px; opacity: 0.65; text-decoration: line-through; margin-right: 3px;">${job.baseline_score}%</span><span style="color: #34d399; font-weight: 700;">🎯 ${job.tailored_score}%</span>`
+      ? `${Number.isFinite(job.base_cv_score) ? `<span style="font-size: 11px; opacity: 0.75; margin-right: 5px;">Base CV ${job.base_cv_score}%</span>` : ""}<span style="color: #93c5fd; font-weight: 700;">${job.ats_score_check?.outcome === "kept_base" ? "Saved" : "Tailored"} ${job.tailored_score}%</span>`
       : (job.fit_score > 0 ? `${job.fit_score}% match` : "Needs full JD");
 
     const isIgnoredRole = job.status === "ignored" || Boolean(job.ignored);
@@ -3184,12 +3403,13 @@ function formatRelativeDate(dateStr, timeStr) {
 
 function selectJob(job) {
   normalizeJobDisplay(job);
+  if (selectedJob?.id !== job.id) currentDocLang = "native";
   selectedJob = job;
   window.__saveLatexEditor_cv = null;
   window.__saveLatexEditor_cover = null;
 
   // Clear stale tailored cache if it belonged to another job
-  if (activeTailoredData && activeTailoredData.jobId && activeTailoredData.jobId !== job.id) {
+  if (activeTailoredData && (activeTailoredData.jobId !== job.id || activeTailoredData.profileId !== activeProfile?.id)) {
     activeTailoredData = null;
   }
 
@@ -3216,8 +3436,8 @@ function selectJob(job) {
 
   const atsBadge = document.getElementById("studioAtsBadge");
   if (atsBadge) {
-    if (job.tailored_score && job.baseline_score && job.tailored_score !== job.baseline_score) {
-      atsBadge.innerHTML = `🎯 <span style="opacity: 0.7; text-decoration: line-through; font-size: 11.5px; margin-right: 3px;">${job.baseline_score}%</span> <span style="color: #34d399; font-weight: 800;">${job.tailored_score}%</span> <span style="font-size: 10.5px; opacity: 0.85; margin-left: 3px; font-weight: 600;">(Tailored ATS)</span>`;
+    if (hasTailoredCvScore(job)) {
+      atsBadge.innerHTML = `🎯 ${Number.isFinite(job.base_cv_score) ? `<span style="opacity: 0.8; font-size: 11.5px; margin-right: 3px;">Base CV ${job.base_cv_score}%</span>` : ""} <span style="color: #93c5fd; font-weight: 800;">${job.ats_score_check?.outcome === "kept_base" ? "Saved CV" : "Tailored CV"} ${job.tailored_score}%</span>`;
     } else {
       atsBadge.innerHTML = `🎯 <span id="studioAtsScore">${job.fit_score > 0 ? `${job.fit_score}%` : "Needs JD"}</span> Match`;
     }
@@ -3334,28 +3554,42 @@ function selectJob(job) {
   studioActionsBar.style.display = "flex";
   studioTabs.style.display = "flex";
 
-  const chkDeep = document.getElementById("chkDeepTailor");
-  if (chkDeep) {
-    const isDeep = Boolean(job.is_deep_tailored !== undefined ? job.is_deep_tailored : activeProfile?.enableDeepTailor);
-    syncDeepTailorBtnState(isDeep);
-    updateTailorBtnLabel();
+  updateInstructionsButton(job);
+  updateApplicationStatusControls(job);
+
+  // Auto-hydrate incomplete descriptions without replacing a tailored CV's score.
+  const profileId = activeProfile?.id;
+  const isSnippet = !job.full_jd ||
+    job.full_jd.length < 500 ||
+    job.full_jd.endsWith("...") ||
+    job.full_jd.endsWith("…") ||
+    (job.portal === "reed" && job.full_jd.length < 800);
+
+  if (isSnippet && job.url) {
+    fetch("/api/jobs/hydrate-jd", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jobId: job.id, force: true })
+    })
+      .then(res => res.json())
+      .then(data => {
+        if (!data.success || !data.fullJd || selectedJob?.id !== job.id || activeProfile?.id !== profileId) return;
+        selectedJob.full_jd = data.fullJd;
+        if (data.analysis && !selectedJob.cv_file) {
+          selectedJob.analysis = data.analysis;
+          selectedJob.fit_score = data.analysis.overallScore;
+          const scoreEl = document.getElementById("studioAtsScore");
+          if (scoreEl) scoreEl.textContent = `${data.analysis.overallScore}%`;
+        }
+        if (currentTab === "tab-details") renderDetailsTab();
+      })
+      .catch(() => {});
   }
 
-  const btnCustomInstructions = document.getElementById("btnCustomInstructions");
-  const customInstructionsLabel = document.getElementById("customInstructionsLabel");
-  if (btnCustomInstructions && customInstructionsLabel) {
-    const hasInstructions = Boolean(job.user_instructions && job.user_instructions.trim());
-    if (hasInstructions) {
-      customInstructionsLabel.textContent = "AI Instructions (Active)";
-      btnCustomInstructions.style.borderColor = "var(--apple-blue)";
-      btnCustomInstructions.style.color = "var(--apple-blue)";
-    } else {
-      customInstructionsLabel.textContent = "AI Instructions";
-      btnCustomInstructions.style.borderColor = "";
-      btnCustomInstructions.style.color = "";
-    }
-  }
+  renderStudioTabContent();
+}
 
+function updateApplicationStatusControls(job) {
   const appliedSvgCheck = document.getElementById("appliedSvgCheck");
   const markAppliedText = document.getElementById("markAppliedText");
   if (job.status === "applied") {
@@ -3389,39 +3623,27 @@ function selectJob(job) {
       if (ignoreJobSvg) ignoreJobSvg.innerHTML = `<circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/>`;
     }
   }
+}
 
-  // Auto-hydrate complete Job Description if missing, truncated, or a Reed snippet
-  const isSnippet = !job.full_jd ||
-    job.full_jd.length < 500 ||
-    job.full_jd.endsWith("...") ||
-    job.full_jd.endsWith("…") ||
-    (job.portal === "reed" && job.full_jd.length < 800);
+function hasTailoredCvScore(job) {
+  return Boolean(job?.cv_file && Number.isFinite(job.baseline_score) && Number.isFinite(job.tailored_score));
+}
 
-  if (isSnippet && job.url) {
-    fetch("/api/jobs/hydrate-jd", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ jobId: job.id, force: true })
-    })
-      .then(res => res.json())
-      .then(data => {
-        if (data.success && data.fullJd && selectedJob && selectedJob.id === job.id) {
-          selectedJob.full_jd = data.fullJd;
-          if (data.analysis) {
-            selectedJob.analysis = data.analysis;
-            selectedJob.fit_score = data.analysis.overallScore;
-            const scoreEl = document.getElementById("studioAtsScore");
-            if (scoreEl) scoreEl.textContent = `${data.analysis.overallScore}%`;
-          }
-          if (currentTab === "tab-details") {
-            renderDetailsTab();
-          }
-        }
-      })
-      .catch(() => {});
+function updateInstructionsButton(job) {
+  const btnCustomInstructions = document.getElementById("btnCustomInstructions");
+  const customInstructionsLabel = document.getElementById("customInstructionsLabel");
+  if (btnCustomInstructions && customInstructionsLabel) {
+    const hasInstructions = Boolean(job.user_instructions && job.user_instructions.trim());
+    if (hasInstructions) {
+      customInstructionsLabel.textContent = "AI Instructions (Active)";
+      btnCustomInstructions.style.borderColor = "var(--apple-blue)";
+      btnCustomInstructions.style.color = "var(--apple-blue)";
+    } else {
+      customInstructionsLabel.textContent = "AI Instructions";
+      btnCustomInstructions.style.borderColor = "";
+      btnCustomInstructions.style.color = "";
+    }
   }
-
-  renderStudioTabContent();
 }
 
 function formatSummaryClient(text) {
@@ -3537,7 +3759,7 @@ function cleanEducationItemClient(item) {
 function renderStudioTabContent() {
   if (!selectedJob) return;
 
-  if (isTailoringActive) {
+  if (tailoringForSelection()) {
     if (currentTab === "tab-cv") {
       if (!document.querySelector(".tailoring-loader-card")) {
         renderTailoringProgressCard();
@@ -3562,17 +3784,35 @@ function renderStudioTabContent() {
 let currentCVViewMode = "visual";
 let currentCoverViewMode = "visual";
 let currentDocLang = "native"; // "native" (original language) or "english"
-let currentRenderJobId = null;
+let documentRenderRequest = 0;
 
 function safePdfPart(value, fallback = "item") {
   const clean = String(value || fallback).toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 60);
   return clean || fallback;
 }
 
+function applicationDocument(type, job = selectedJob) {
+  const nativePath = type === "cover" ? job?.cover_file : job?.cv_file;
+  const englishPath = type === "cover" ? job?.cover_english_file : job?.cv_english_file;
+  const isDual = Boolean(nativePath && englishPath && nativePath !== englishPath);
+  const english = isDual && currentDocLang === "english";
+  const languageNames = { de: "German", es: "Spanish", fr: "French", it: "Italian", nl: "Dutch" };
+  return {
+    path: (english ? englishPath : nativePath) || "",
+    isDual,
+    english,
+    languageName: job?.resume_language_name || languageNames[job?.resume_language] || "Original",
+  };
+}
+
 function currentPdfFilename(type) {
-  const isDual = activeTailoredData && activeTailoredData.jobId === selectedJob?.id && activeTailoredData.hasDualLanguage;
-  const langSuffix = isDual && currentDocLang === "english" ? "_EN" : "";
-  return `${safePdfPart(activeProfile?.name, "candidate")}_${safePdfPart(activeProfile?.id, "profile")}_${safePdfPart(selectedJob?.company, "company")}_${safePdfPart(selectedJob?.title, "role")}_${type.toUpperCase()}${langSuffix}.pdf`;
+  const { path, english } = applicationDocument(type);
+  const langSuffix = english ? "_EN" : "";
+  const posting = path.match(/_([0-9a-f]{12})(?:_[a-z]{2})?\.tex$/)?.[1] || safePdfPart(selectedJob?.id, "posting").slice(-24);
+  if (type === "cv") {
+    return `cv_${safePdfPart(activeProfile?.id, "profile")}_${posting}_CV${langSuffix}.pdf`;
+  }
+  return `${safePdfPart(activeProfile?.name, "candidate")}_${safePdfPart(activeProfile?.id, "profile")}_${safePdfPart(selectedJob?.company, "company")}_${safePdfPart(selectedJob?.title, "role")}_${posting}_COVER${langSuffix}.pdf`;
 }
 
 function cleanLatexText(str) {
@@ -3666,7 +3906,7 @@ function extractResumeItems(blockText) {
 
   // Fallback for standard \item bullets if \resumeItem was not used
   if (items.length === 0 && /\\item\b/i.test(blockText)) {
-    const pieces = blockText.split(/\\item\s+/i).slice(1);
+    const pieces = blockText.split(/\\item\b\s*/i).slice(1);
     for (const piece of pieces) {
       const line = piece.split(/\\resumeItem|\\resumeSubheading|\\end\{itemize\}|\\end\{document\}/)[0];
       const cleaned = cleanLatexText(line);
@@ -3680,6 +3920,9 @@ function extractResumeItems(blockText) {
 function parseLatexCV(latex) {
   const result = {
     summary: "",
+    summaryItems: [],
+    certifications: [],
+    certificationsTitle: "",
     experience: [],
     skillsHtml: "",
     skillsCategories: [],
@@ -3738,9 +3981,8 @@ function parseLatexCV(latex) {
       result.hasParsedSummarySection = true;
       const rawSummaryContent = extractSectionContent(latex, summaryPattern);
       if (rawSummaryContent) {
-        if (/\\resumeItem\{/i.test(rawSummaryContent)) {
-          const items = extractResumeItems(rawSummaryContent);
-          result.summary = items.join(" ");
+        if (/\\resumeItem\s*\{|\\begin\{itemize\}/i.test(rawSummaryContent)) {
+          result.summaryItems = extractResumeItems(rawSummaryContent);
         } else {
           let s = rawSummaryContent
             .replace(/\\resumeItemListStart|\\resumeItemListEnd/g, "")
@@ -3829,6 +4071,13 @@ function parseLatexCV(latex) {
       }
     }
 
+    const certPattern = /\\section\{(?:Certifications|Zertifizierungen|Certificaciones|Certificazioni|Certificeringen)\}/i;
+    const certHeading = latex.match(certPattern);
+    if (certHeading) {
+      result.certificationsTitle = cleanLatexText(certHeading[0].replace(/\\section\{|\}/g, ""));
+      result.certifications = extractResumeItems(extractSectionContent(latex, certPattern));
+    }
+
     // 5. Education
     const eduPattern = /\\section\{(?:(?:Education(?:\s*(?:&|and)\s*Certifications?)?)|Ausbildung|Formación|Formation|Formazione|Opleiding)\}/i;
     const eduTitleMatch = latex.match(eduPattern);
@@ -3861,14 +4110,7 @@ function parseLatexCV(latex) {
 function renderVisualCVHtml(texCode) {
   if (!texCode) return "";
   const parsed = parseLatexCV(texCode);
-  const isGermanDoc = currentDocLang === "english"
-    ? false
-    : Boolean(
-        activeTailoredData?.language === "de" ||
-        parsed.language === "de" ||
-        /\\usepackage\[(?:ngerman|german)\]\{babel\}/i.test(texCode) ||
-        /\\section\{Profil\}/i.test(texCode)
-      );
+  const isGermanDoc = parsed.language === "de";
   const nameToRender = parsed.name || activeProfile?.name || "Candidate";
   const latexRoleMatch = texCode.match(/\\textbf\{\\large\s*([^}]+)\}/i) || texCode.match(/\\large\s*\{?([^\\}\n]+)\}?\s*\\\\\s*\\small/i);
   const rawHeadline = parsed.role || (latexRoleMatch ? cleanLatexText(latexRoleMatch[1]) : (selectedJob?.title || activeProfile?.headline));
@@ -3905,7 +4147,7 @@ function renderVisualCVHtml(texCode) {
       }))));
 
   let summaryToRender = parsed.summary;
-  if (!summaryToRender && !parsed.hasParsedSummarySection) {
+  if (!summaryToRender && !parsed.hasParsedSummarySection && !texCode.includes("\\newcommand{\\resumeItem}")) {
     if (activeProfile?.summary) {
       summaryToRender = cleanLatexText(activeProfile.summary);
     } else if (isGermanDoc) {
@@ -3954,10 +4196,12 @@ function renderVisualCVHtml(texCode) {
         </div>
       </div>
 
-      ${summaryToRender ? `
+      ${summaryToRender || parsed.summaryItems.length ? `
       <div class="ats-section">
         <div class="ats-section-title">${isGermanDoc ? 'Profil' : 'Summary'}</div>
-        <div class="ats-summary">${formatSummaryClient(summaryToRender)}</div>
+        ${parsed.summaryItems.length
+          ? `<ul class="ats-bullet-list">${parsed.summaryItems.map(item => `<li>${item}</li>`).join("")}</ul>`
+          : `<div class="ats-summary">${formatSummaryClient(summaryToRender)}</div>`}
       </div>` : ''}
 
       ${expToRender.length > 0 ? `
@@ -3975,6 +4219,22 @@ function renderVisualCVHtml(texCode) {
             </div>
             <ul class="ats-bullet-list">
               ${exp.items.map(bullet => `<li>${bullet}</li>`).join("")}
+            </ul>
+          </div>
+        `).join("")}
+      </div>` : ''}
+
+      ${projectsToRender.length > 0 ? `
+      <div class="ats-section">
+        <div class="ats-section-title">${isGermanDoc ? 'Projekte' : 'Technical Projects'}</div>
+        ${projectsToRender.map(proj => `
+          <div class="ats-entry">
+            <div class="ats-subheading-row1">
+              <span class="ats-company">${escapeHtml(proj.name)} ${proj.tools ? `<span style="font-weight: 400; font-style: italic;">| ${escapeHtml(proj.tools)}</span>` : ''}</span>
+              <span class="ats-location">${escapeHtml(proj.category || "")}</span>
+            </div>
+            <ul class="ats-bullet-list">
+              ${proj.items.map(b => `<li>${b}</li>`).join("")}
             </ul>
           </div>
         `).join("")}
@@ -3999,20 +4259,10 @@ function renderVisualCVHtml(texCode) {
         </div>
       </div>` : '')}
 
-      ${projectsToRender.length > 0 ? `
+      ${parsed.certifications.length > 0 ? `
       <div class="ats-section">
-        <div class="ats-section-title">${isGermanDoc ? 'Projekte' : 'Technical Projects'}</div>
-        ${projectsToRender.map(proj => `
-          <div class="ats-entry">
-            <div class="ats-subheading-row1">
-              <span class="ats-company">${escapeHtml(proj.name)} ${proj.tools ? `<span style="font-weight: 400; font-style: italic;">| ${escapeHtml(proj.tools)}</span>` : ''}</span>
-              <span class="ats-location">${escapeHtml(proj.category || "")}</span>
-            </div>
-            <ul class="ats-bullet-list">
-              ${proj.items.map(b => `<li>${b}</li>`).join("")}
-            </ul>
-          </div>
-        `).join("")}
+        <div class="ats-section-title">${parsed.certificationsTitle}</div>
+        <ul class="ats-bullet-list">${parsed.certifications.map(item => `<li>${item}</li>`).join("")}</ul>
       </div>` : ''}
 
       ${eduToRender.length > 0 ? `
@@ -4032,13 +4282,6 @@ function renderVisualCVHtml(texCode) {
         `).join("")}
       </div>` : ''}
 
-      ${((!parsed.education || parsed.education.length === 0) && (activeProfile?.certifications || []).length > 0) ? `
-      <div class="ats-section">
-        <div class="ats-section-title">${isGermanDoc ? 'Zertifizierungen' : 'Certifications'}</div>
-        <div class="ats-skills-line" style="margin-top: 4px;">
-          ${activeProfile.certifications.map(c => `${escapeHtml(c.name)} (${escapeHtml(c.issuer)}${c.year ? ` - ${escapeHtml(c.year)}` : ''})`).join(" · ")}
-        </div>
-      </div>` : ''}
     </div>
   `;
 }
@@ -4506,8 +4749,9 @@ function setupLatexEditor(containerId, type, docPath, initialCode, onSaved) {
   window[`__saveLatexEditor_${type}`] = async () => {
     clearTimeout(autoSaveDebounce);
     if (textarea && textarea.value !== lastSavedCode) {
-      await doSave(false);
+      return doSave(false);
     }
+    return true;
   };
 
   textarea.addEventListener("input", () => {
@@ -4557,23 +4801,19 @@ function setupLatexEditor(containerId, type, docPath, initialCode, onSaved) {
 
 async function renderCVTab() {
   const targetJob = selectedJob;
-  if (!targetJob) return;
-  if (isTailoringActive) {
+  if (!targetJob || currentTab !== "tab-cv") return;
+  if (tailoringForSelection()) {
     if (!document.querySelector(".tailoring-loader-card")) {
       renderTailoringProgressCard();
     }
     return;
   }
-  const thisJobId = targetJob.id;
-  currentRenderJobId = thisJobId;
-
-  const isDual = activeTailoredData && activeTailoredData.jobId === targetJob.id && activeTailoredData.hasDualLanguage;
-  const cvPath = (isDual && currentDocLang === "english" && activeTailoredData.cvEnglishPath)
-    ? activeTailoredData.cvEnglishPath
-    : (targetJob.cv_file || "");
+  const profileId = activeProfile?.id;
+  const renderRequest = ++documentRenderRequest;
+  const { path: cvPath, isDual, english, languageName } = applicationDocument("cv", targetJob);
 
   if (!cvPath) {
-    if (isTailoringActive) {
+    if (tailoringForSelection()) {
       if (!document.querySelector(".tailoring-loader-card")) {
         renderTailoringProgressCard();
       }
@@ -4618,8 +4858,8 @@ async function renderCVTab() {
     console.error(e);
   }
 
-  if (selectedJob?.id !== thisJobId) return;
-  if (isTailoringActive) {
+  if (renderRequest !== documentRenderRequest || selectedJob?.id !== targetJob.id || activeProfile?.id !== profileId || currentTab !== "tab-cv") return;
+  if (tailoringForSelection()) {
     if (!document.querySelector(".tailoring-loader-card")) {
       renderTailoringProgressCard();
     }
@@ -4644,15 +4884,15 @@ async function renderCVTab() {
   const langPills = isDual ? `
     <div style="display: flex; align-items: center; gap: 4px; background: rgba(255,255,255,0.06); padding: 2px 6px; border-radius: 6px; border: 1px solid var(--border-subtle); margin-right: 6px;">
       <span style="font-size: 11px; font-weight: 600; color: var(--text-tertiary); text-transform: uppercase;">Edition:</span>
-      <button type="button" class="btn ${currentDocLang === 'native' ? 'btn-primary' : 'btn-secondary'}" id="btnCvLangNative" style="font-size: 11px; padding: 2px 7px; border-radius: 4px;">${activeTailoredData.languageName || 'Original'}</button>
-      <button type="button" class="btn ${currentDocLang === 'english' ? 'btn-primary' : 'btn-secondary'}" id="btnCvLangEnglish" style="font-size: 11px; padding: 2px 7px; border-radius: 4px;">🇬🇧 English</button>
+      <button type="button" class="btn ${english ? 'btn-secondary' : 'btn-primary'}" id="btnCvLangNative" style="font-size: 11px; padding: 2px 7px; border-radius: 4px;">${escapeHtml(languageName)}</button>
+      <button type="button" class="btn ${english ? 'btn-primary' : 'btn-secondary'}" id="btnCvLangEnglish" style="font-size: 11px; padding: 2px 7px; border-radius: 4px;">🇬🇧 English</button>
     </div>
   ` : '';
 
   studioContent.innerHTML = `
     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; max-width: 820px; margin-left: auto; margin-right: auto; flex-wrap: wrap; gap: 8px;">
       <div style="font-size: 12.5px; color: var(--text-secondary); display: flex; align-items: center; gap: 8px;">
-        <span><b>Format:</b> ATS Single-Page (100% Parsable Unicode)</span>
+        <span><b>Format:</b> ATS CV</span>
         ${(selectedJob.is_deep_tailored || activeTailoredData?.is_deep_tailored) ? '<span class="meta-pill status-tailored" style="font-size: 10.5px; padding: 1px 7px;">🎯 Deep Tech Match</span>' : ''}
       </div>
       <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
@@ -4713,17 +4953,13 @@ async function renderCVTab() {
 
 async function renderCoverTab() {
   const targetJob = selectedJob;
-  if (!targetJob) return;
-  if (isTailoringActive) {
+  if (!targetJob || currentTab !== "tab-cover") return;
+  if (tailoringForSelection()) {
     return;
   }
-  const thisJobId = targetJob.id;
-  currentRenderJobId = thisJobId;
-
-  const isDual = activeTailoredData && activeTailoredData.jobId === targetJob.id && activeTailoredData.hasDualLanguage;
-  const coverPath = (isDual && currentDocLang === "english" && activeTailoredData.coverEnglishPath)
-    ? activeTailoredData.coverEnglishPath
-    : (targetJob.cover_file || "");
+  const profileId = activeProfile?.id;
+  const renderRequest = ++documentRenderRequest;
+  const { path: coverPath, isDual, english, languageName } = applicationDocument("cover", targetJob);
 
   if (!coverPath) {
     studioContent.innerHTML = `
@@ -4765,7 +5001,7 @@ async function renderCoverTab() {
     console.error(e);
   }
 
-  if (selectedJob?.id !== thisJobId) return;
+  if (renderRequest !== documentRenderRequest || selectedJob?.id !== targetJob.id || activeProfile?.id !== profileId || currentTab !== "tab-cover") return;
 
   if (!texCode) {
     studioContent.innerHTML = `
@@ -4785,8 +5021,8 @@ async function renderCoverTab() {
   const langPills = isDual ? `
     <div style="display: flex; align-items: center; gap: 4px; background: rgba(255,255,255,0.06); padding: 2px 6px; border-radius: 6px; border: 1px solid var(--border-subtle); margin-right: 6px;">
       <span style="font-size: 11px; font-weight: 600; color: var(--text-tertiary); text-transform: uppercase;">Edition:</span>
-      <button type="button" class="btn ${currentDocLang === 'native' ? 'btn-primary' : 'btn-secondary'}" id="btnCoverLangNative" style="font-size: 11px; padding: 2px 7px; border-radius: 4px;">${activeTailoredData.languageName || 'Original'}</button>
-      <button type="button" class="btn ${currentDocLang === 'english' ? 'btn-primary' : 'btn-secondary'}" id="btnCoverLangEnglish" style="font-size: 11px; padding: 2px 7px; border-radius: 4px;">🇬🇧 English</button>
+      <button type="button" class="btn ${english ? 'btn-secondary' : 'btn-primary'}" id="btnCoverLangNative" style="font-size: 11px; padding: 2px 7px; border-radius: 4px;">${escapeHtml(languageName)}</button>
+      <button type="button" class="btn ${english ? 'btn-primary' : 'btn-secondary'}" id="btnCoverLangEnglish" style="font-size: 11px; padding: 2px 7px; border-radius: 4px;">🇬🇧 English</button>
     </div>
   ` : '';
 
@@ -4888,10 +5124,17 @@ function renderDetailsTab() {
   const gapSkills = analysis.gapKeywords?.length 
     ? analysis.gapKeywords 
     : [];
+  const aliasesByTerm = new Map((analysis.requirements || []).map(item => [item.requirement, item.aliases || []]));
+  const keywordTooltip = term => {
+    const aliases = aliasesByTerm.get(term);
+    return aliases?.length ? ` title="${escapeHtml(`Also checks ${aliases.join(", ")}`)}"` : "";
+  };
 
-  const isTailored = Boolean(selectedJob.tailored_score && selectedJob.baseline_score && selectedJob.tailored_score !== selectedJob.baseline_score);
-  const baselineScore = selectedJob.baseline_score || fitScore;
-  const tailoredScore = selectedJob.tailored_score || fitScore;
+  const isTailored = hasTailoredCvScore(selectedJob);
+  const baselineScore = selectedJob.baseline_score ?? fitScore;
+  const baseCvScore = selectedJob.base_cv_score;
+  const tailoredScore = selectedJob.tailored_score ?? fitScore;
+  const keptBase = selectedJob.ats_score_check?.outcome === "kept_base";
 
   studioContent.innerHTML = `
     <div style="max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px;">
@@ -4900,13 +5143,13 @@ function renderDetailsTab() {
       <div class="ats-overview-card">
         <div>
           <div style="font-size: 11px; text-transform: uppercase; font-weight: 700; color: #34d399; letter-spacing: 0.5px;">
-            ${isTailored ? "Dual-Track ATS Compatibility Assessment" : "ATS Compatibility Assessment"}
+            ${isTailored ? "CV match comparison" : "Profile fit"}
           </div>
           <div class="ats-overall-number">
             ${isTailored ? `
               <div style="display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;">
-                <span style="font-size: 16px; color: #94a3b8; text-decoration: line-through; opacity: 0.75;">${baselineScore}% Baseline</span>
-                <span style="font-size: 22px; color: #34d399; font-weight: 800;">➔ 🎯 ${tailoredScore}% Tailored ATS</span>
+                ${Number.isFinite(baseCvScore) ? `<span style="font-size: 16px; color: #94a3b8;" title="CV rendered from your saved profile before job-specific tailoring">Base CV ${baseCvScore}%</span>` : ""}
+                <span style="font-size: 22px; color: #93c5fd; font-weight: 800;">${keptBase ? "Saved CV" : "Tailored CV"} ${tailoredScore}%</span>
                 <span style="font-size: 13px; font-weight: 600; color: #34d399;">✨ ${verdict}</span>
               </div>
             ` : `
@@ -4918,34 +5161,37 @@ function renderDetailsTab() {
           </div>
           <div style="font-size: 12px; color: var(--text-secondary); margin-top: 4px;">
             ${isTailored 
-              ? `Tailored resume for <b>${escapeHtml(activeProfile?.name || "Candidate")}</b> scanned directly against <b>${escapeHtml(selectedJob.company)}</b> requirements`
+              ? `Profile fit ${baselineScore}% · Both CV scores use the same job requirements`
               : `Benchmarked for <b>${escapeHtml(activeProfile?.name || "Candidate")}</b> against <b>${escapeHtml(selectedJob.company)}</b>`
             }
           </div>
           ${isTailored ? `
-            <div style="display: flex; gap: 10px; margin-top: 10px; flex-wrap: wrap;">
-              <div style="background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 6px 10px; font-size: 11.5px;">
-                <span style="color: #94a3b8;">Untailored Master Background:</span> <b style="color: #cbd5e1;">${baselineScore}%</b>
-              </div>
-              <div style="background: rgba(52,211,153,0.1); border: 1px solid rgba(52,211,153,0.3); border-radius: 6px; padding: 6px 10px; font-size: 11.5px;">
-                <span style="color: #34d399;">Optimized Application Document:</span> <b style="color: #34d399;">${tailoredScore}% (+${tailoredScore - baselineScore}%)</b>
-              </div>
-            </div>
+            ${keptBase ? '<div style="margin-top: 8px; font-size: 12px;">Kept the base CV because the rewrite scored lower.</div>' : ""}
+            ${Number.isFinite(baseCvScore) && tailoredScore < baseCvScore ? '<div style="margin-top: 8px; font-size: 12px;">This saved draft scores below the current base CV. Tailor again to check a new version.</div>' : ""}
             ${(selectedJob.tailor_report || activeTailoredData?.tailorReport) ? (() => {
               const r = selectedJob.tailor_report || activeTailoredData?.tailorReport;
+              const checks = r.pdfInstructionChecks || r.instructionChecks || [];
               return `
                 <div style="display: flex; gap: 8px; margin-top: 10px; align-items: center; flex-wrap: wrap;">
                   <span class="meta-pill" style="font-size: 11px; padding: 3px 8px; ${r.isAiSuccess ? 'background: rgba(52,211,153,0.15); border-color: rgba(52,211,153,0.35); color: #34d399;' : 'background: rgba(251,191,36,0.15); border-color: rgba(251,191,36,0.35); color: #fbbf24;'}">
-                    ${r.isAiSuccess ? (r.engine === 'builtin' ? '⚡ Built-in Engine' : `✨ ${escapeHtml(r.engineModel)}`) : '⚠️ AI Offline · Local Fallback'}
+                    ${escapeHtml(r.engineNotice || (r.isAiSuccess ? r.engineModel : "Local fallback"))}
                   </span>
+                  ${r.summarySource ? `<span>Summary ${r.summarySource === "ai" ? "written with AI" : "from the local engine"}</span>` : ""}
+                  ${r.deepTailored && r.bulletsPreservedCount !== undefined ? `<span>${r.bulletsUpdatedCount} work bullets rewritten with AI${r.bulletsPreservedCount ? ` · ${r.bulletsPreservedCount} kept from source after fallback` : ""}</span>` : ""}
+                  ${r.bulletsAddedCount ? `<span>${r.bulletsAddedCount} evidence-checked work ${r.bulletsAddedCount === 1 ? "bullet" : "bullets"} added</span>` : ""}
                   ${r.designation ? `
                     <span class="meta-pill" style="font-size: 11px; padding: 3px 8px; background: rgba(59, 130, 246, 0.15); border-color: rgba(59, 130, 246, 0.35); color: #60a5fa;" title="AI-synthesized humanly believable title for CV">
-                      🎯 Title: ${escapeHtml(r.designation)}
+                      Title ${escapeHtml(r.designation)}
                     </span>
                   ` : ''}
                   ${r.deepTailored ? `
                     <span class="meta-pill" style="font-size: 11px; padding: 3px 8px; background: rgba(10, 132, 255, 0.15); border-color: rgba(10, 132, 255, 0.35); color: #93c5fd;">
-                      Deep Tech Aligned
+                      Deep Tailoring
+                    </span>
+                  ` : ''}
+                  ${r.policyBypassed ? `
+                    <span class="meta-pill" style="font-size: 11px; padding: 3px 8px; background: rgba(245, 158, 11, 0.15); border-color: rgba(245, 158, 11, 0.35); color: #fbbf24;">
+                      Policy Bypassed
                     </span>
                   ` : ''}
                   ${r.skillsAdded && r.skillsAdded.length ? `
@@ -4953,12 +5199,31 @@ function renderDetailsTab() {
                       Skills integrated: <b style="color: #34d399;">${r.skillsAdded.map(s => escapeHtml(s)).join(', ')}</b>
                     </span>
                   ` : ''}
+                  ${r.taxonomyLearned?.length ? `
+                    <span style="font-size: 11.5px; color: #94a3b8;">
+                      Taxonomy learned for this profession: <b style="color: #60a5fa;">${r.taxonomyLearned.map(s => escapeHtml(s)).join(', ')}</b>
+                    </span>
+                  ` : ''}
+                  ${r.unplacedExperienceKeywords?.length ? `
+                    <span style="font-size: 11.5px; color: #fbbf24;">
+                      No matching source task was available for ${r.unplacedExperienceKeywords.map(escapeHtml).join(', ')}. Add an accurate task to the profile to place these terms in work history.
+                    </span>
+                  ` : ''}
+                  ${checks.map(check => `<span class="meta-pill">${check.status === "verified" ? (r.pdfInstructionChecks ? "PDF verified" : "Draft checked") : "Needs review"} · ${escapeHtml(check.instruction)}</span>`).join("")}
                 </div>
+                ${r.workBulletSuggestions?.length ? `
+                  <div style="margin-top: 10px; color: var(--text-secondary); font-size: 12px;">
+                    <strong>Draft work bullets to verify</strong>
+                    <p>If a draft is accurate, enter it in AI Instructions as “At [employer], add this responsibility: I [task].” Then tailor the CV again.</p>
+                    <ul>
+                      ${r.workBulletSuggestions.map(item => `<li><strong>${escapeHtml([item.company, item.role].filter(Boolean).join(" · "))}</strong> ${escapeHtml(item.text)}</li>`).join("")}
+                    </ul>
+                  </div>` : ""}
               `;
             })() : ''}
           ` : `
             <div style="margin-top: 8px; font-size: 11.5px; color: #93c5fd;">
-              💡 <i>Tip: Click <b>"⚡ Tailor CV & Cover Letter"</b> above to front-load matching skills and lift ATS score to 90%+</i>
+              Tailor the application to see a score based on the generated CV.
             </div>
           `}
         </div>
@@ -4974,13 +5239,13 @@ function renderDetailsTab() {
       <div class="ats-scorecard">
         <div style="font-size: 13px; font-weight: 700; color: var(--text-primary); display: flex; justify-content: space-between;">
           <span>Multi-Dimensional Competency & Gate Evaluation</span>
-          <span style="font-size: 11px; font-weight: normal; color: var(--text-tertiary);">Grounded Evidence Engine</span>
+          <span style="font-size: 11px; font-weight: normal; color: var(--text-tertiary);">${analysis.keywordSource === "ai" ? "Keywords grouped by AI" : "Local keyword matching"}</span>
         </div>
 
         <div class="ats-radar-grid">
           <!-- 1. Technical -->
           <div class="ats-dim-card">
-            <div class="ats-dim-header">🛠️ Technical Stack</div>
+            <div class="ats-dim-header">Role Skills</div>
             <div class="ats-dim-score">${techScore}%</div>
             <div class="ats-dim-bar"><div class="ats-dim-fill" style="width: ${techScore}%; background: #34d399;"></div></div>
             <div class="ats-dim-note">${escapeHtml(techNote)}</div>
@@ -5025,14 +5290,14 @@ function renderDetailsTab() {
         <div style="border-top: 1px solid var(--border-subtle); padding-top: 14px; margin-top: 4px;">
           <div style="font-size: 12px; font-weight: 600; margin-bottom: 8px; color: #cbd5e1;">Matched Core Competencies (${matchedSkills.length}):</div>
           <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px;">
-            ${matchedSkills.map(s => `<span style="padding: 3px 9px; background: rgba(48, 209, 88, 0.18); border: 1px solid rgba(48, 209, 88, 0.35); color: #34d399; border-radius: 4px; font-size: 11.5px; font-weight: 600;">✓ ${escapeHtml(s)}</span>`).join("")}
+            ${matchedSkills.map(s => `<span${keywordTooltip(s)} style="padding: 3px 9px; background: rgba(48, 209, 88, 0.18); border: 1px solid rgba(48, 209, 88, 0.35); color: #34d399; border-radius: 4px; font-size: 11.5px; font-weight: 600;">✓ ${escapeHtml(s)}</span>`).join("")}
             ${matchedSkills.length === 0 ? '<span style="font-size: 12px; color: #94a3b8;">No verified matches yet. Add the complete job description.</span>' : ''}
           </div>
 
           ${gapSkills.length > 0 ? `
           <div style="font-size: 12px; font-weight: 600; margin-bottom: 8px; color: #cbd5e1;">Target Focus / Complementary Keywords (${gapSkills.length}):</div>
           <div style="display: flex; flex-wrap: wrap; gap: 6px;">
-            ${gapSkills.map(s => `<span style="padding: 3px 9px; background: rgba(255, 214, 10, 0.12); border: 1px solid rgba(255, 214, 10, 0.3); color: #fde047; border-radius: 4px; font-size: 11.5px;">+ ${escapeHtml(s)}</span>`).join("")}
+            ${gapSkills.map(s => `<span${keywordTooltip(s)} style="padding: 3px 9px; background: rgba(255, 214, 10, 0.12); border: 1px solid rgba(255, 214, 10, 0.3); color: #fde047; border-radius: 4px; font-size: 11.5px;">+ ${escapeHtml(s)}</span>`).join("")}
           </div>` : ''}
         </div>
       </div>
@@ -5471,7 +5736,7 @@ function renderJobChatTab() {
               </button>
             </h3>
             <div class="job-chat-header-sub" style="margin-top: 3px;">
-              Grounded in candidate <b>${escapeHtml(activeProfile?.name || "Candidate")}</b>, tailored CV, and full job description · <b>${selectedJob.tailored_score && selectedJob.baseline_score && selectedJob.tailored_score !== selectedJob.baseline_score ? `${selectedJob.baseline_score}% Baseline ➔ ${selectedJob.tailored_score}% Tailored ATS Match` : `${fitScore}% Match`}</b>
+              Grounded in candidate <b>${escapeHtml(activeProfile?.name || "Candidate")}</b> and the full job description · <b>${hasTailoredCvScore(selectedJob) ? `CV match ${selectedJob.tailored_score}%` : `Profile fit ${fitScore}%`}</b>
             </div>
           </div>
         </div>
@@ -5739,31 +6004,22 @@ async function sendJobChatMessage(text) {
 }
 
 function updateTailorBtnLabel() {
-  const chk = document.getElementById("chkDeepTailor");
   const txt = document.getElementById("btnTailorText");
+  const deepText = document.getElementById("btnDeepTailorText");
   const spinner = document.getElementById("tailorSpinner");
   const wandSvg = document.getElementById("tailorWandSvg");
   if (spinner) spinner.style.display = "none";
   if (wandSvg) wandSvg.style.display = "inline-block";
-  if (txt) {
-    txt.textContent = (chk && chk.checked) ? "Deep Tailor Application" : "Tailor Application";
-  }
-}
-
-function syncDeepTailorBtnState(isActive) {
-  const btn = document.getElementById("btnToggleDeepTailor");
-  const chk = document.getElementById("chkDeepTailor");
-  const check = document.getElementById("targetStackCheck");
-  const dot = document.getElementById("targetStackDot");
-  const label = document.getElementById("targetStackLabel");
-  if (chk) chk.checked = Boolean(isActive);
-  if (btn) btn.classList.toggle("active", Boolean(isActive));
-  if (check) check.style.display = isActive ? "inline" : "none";
-  if (dot) dot.style.display = isActive ? "none" : "inline";
-  if (label) label.textContent = isActive ? "Deep AI Active" : "Deep AI Match";
+  if (txt) txt.textContent = "Tailor Resume";
+  if (deepText) deepText.textContent = "Deep Tailor";
 }
 
 let isTailoringActive = false;
+let tailoringTarget = null;
+
+function tailoringForSelection() {
+  return isTailoringActive && tailoringTarget?.jobId === selectedJob?.id && tailoringTarget?.profileId === activeProfile?.id;
+}
 let tailoringStepTimers = [];
 let tailoringStartedAt = 0;
 
@@ -5780,11 +6036,9 @@ function getTailoringProgressStep() {
   return 4;
 }
 
-function renderTailoringProgressCard(isDeepTailor) {
-  if (!selectedJob) return;
-  const isDeep = isDeepTailor !== undefined
-    ? isDeepTailor
-    : Boolean(document.getElementById("chkDeepTailor")?.checked || activeProfile?.enableDeepTailor);
+function renderTailoringProgressCard() {
+  if (!tailoringForSelection()) return;
+  const isDeep = tailoringTarget.deepTailor;
   const currentStep = getTailoringProgressStep();
   const stepClass = step => step < currentStep ? "completed" : (step === currentStep ? "active" : "");
   const stepMarker = step => step < currentStep ? "✓" : String(step);
@@ -5792,8 +6046,8 @@ function renderTailoringProgressCard(isDeepTailor) {
   studioContent.innerHTML = `
     <div class="tailoring-loader-card">
       <div class="tailoring-pulse-icon">✨</div>
-      <div class="tailoring-loader-title">${isDeep ? "Deep AI Match & Tailoring Active" : "Curating Tailored ATS Resume"}</div>
-      <div class="tailoring-loader-subtitle">Synthesizing aligned experience & keyword match for <b>${escapeHtml(selectedJob.title)}</b> at <b>${escapeHtml(selectedJob.company)}</b>.</div>
+      <div class="tailoring-loader-title">${isDeep ? "Rewriting your CV" : "Tailoring your CV"}</div>
+      <div class="tailoring-loader-subtitle"><b>${escapeHtml(selectedJob.title)}</b> at <b>${escapeHtml(selectedJob.company)}</b></div>
       <div class="apple-progress-bar">
         <div class="apple-progress-bar-fill"></div>
       </div>
@@ -5804,21 +6058,22 @@ function renderTailoringProgressCard(isDeepTailor) {
         </div>
         <div class="tailoring-step-item ${stepClass(2)}" id="tailorStep2">
           <span class="tailoring-step-bullet">${stepMarker(2)}</span>
-          <span>Calibrating engineering experience & keywords</span>
+          <span>${isDeep ? "Applying your instructions" : "Finding relevant experience and skills"}</span>
         </div>
         <div class="tailoring-step-item ${stepClass(3)}" id="tailorStep3">
           <span class="tailoring-step-bullet">${stepMarker(3)}</span>
-          <span>Drafting active-voice humanized LaTeX resume</span>
+          <span>Drafting your CV and cover letter</span>
         </div>
         <div class="tailoring-step-item ${stepClass(4)}" id="tailorStep4">
           <span class="tailoring-step-bullet">${stepMarker(4)}</span>
-          <span>Auditing ATS compliance & verified typography</span>
+          <span>Formatting the CV and checking job match</span>
         </div>
       </div>
     </div>
   `;
 
   const updateProgressCard = () => {
+    if (!tailoringForSelection()) return;
     const step = getTailoringProgressStep();
     for (let index = 1; index <= 4; index++) {
       const item = document.getElementById(`tailorStep${index}`);
@@ -5839,30 +6094,33 @@ function renderTailoringProgressCard(isDeepTailor) {
   });
 }
 
-async function tailorCurrentJob(force = true, customInstructions = null) {
+async function tailorCurrentJob(force = true, isDeepTailor = false, bypassPolicy = false) {
   if (!selectedJob || isTailoringActive) return;
 
-  const chkDeep = document.getElementById("chkDeepTailor");
-  const isDeepTailor = chkDeep ? chkDeep.checked : Boolean(activeProfile?.enableDeepTailor);
-  const instructionsToSend = customInstructions !== null ? customInstructions : (selectedJob.user_instructions || "");
+  const job = selectedJob;
+  const profileId = activeProfile?.id;
+  const sameSelection = () => selectedJob?.id === job.id && activeProfile?.id === profileId;
+  tailoringTarget = { jobId: job.id, profileId, deepTailor: isDeepTailor };
 
   isTailoringActive = true;
   tailoringStartedAt = Date.now();
   clearTailoringStepTimers();
 
-  const btnTailorText = document.getElementById("btnTailorText");
+  const deepButton = document.getElementById("btnDeepTailor");
+  const btnTailorText = document.getElementById(isDeepTailor ? "btnDeepTailorText" : "btnTailorText");
   const tailorSpinner = document.getElementById("tailorSpinner");
   const tailorWandSvg = document.getElementById("tailorWandSvg");
   const btnEmptyTailor = document.getElementById("btnEmptyTailor");
   const btnEmptyTailorText = document.getElementById("btnEmptyTailorText");
 
   btnTailor.disabled = true;
+  if (deepButton) deepButton.disabled = true;
   if (btnEmptyTailor) {
     btnEmptyTailor.disabled = true;
     if (btnEmptyTailorText) btnEmptyTailorText.textContent = "Tailoring in progress...";
   }
-  if (tailorSpinner) tailorSpinner.style.display = "inline-block";
-  if (tailorWandSvg) tailorWandSvg.style.display = "none";
+  if (!isDeepTailor && tailorSpinner) tailorSpinner.style.display = "inline-block";
+  if (!isDeepTailor && tailorWandSvg) tailorWandSvg.style.display = "none";
   if (btnTailorText) {
     btnTailorText.textContent = isDeepTailor ? "Deep Tailoring..." : "Tailoring...";
   }
@@ -5874,22 +6132,23 @@ async function tailorCurrentJob(force = true, customInstructions = null) {
   });
 
   // Render Apple HIG Live Progress Card immediately (for both first generation and re-tailoring)
-  renderTailoringProgressCard(isDeepTailor);
+  renderTailoringProgressCard();
 
   try {
     const res = await fetch("/api/tailor", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        jobId: selectedJob.id,
-        company: selectedJob.company,
-        role: selectedJob.title,
-        location: selectedJob.location,
-        fullJd: selectedJob.full_jd || selectedJob.summary || "",
-        keySkills: selectedJob.key_skills || [],
+        jobId: job.id,
+        profileId,
+        company: job.company,
+        role: job.title,
+        location: job.location,
+        fullJd: job.full_jd || job.summary || "",
+        keySkills: job.key_skills || [],
         force: Boolean(force),
         deepTailor: isDeepTailor,
-        userInstructions: instructionsToSend
+        bypassPolicy: Boolean(bypassPolicy)
       })
     });
 
@@ -5898,70 +6157,109 @@ async function tailorCurrentJob(force = true, customInstructions = null) {
       clearTailoringStepTimers();
       isTailoringActive = false;
 
-      selectedJob.status = "drafted";
-      selectedJob.cv_file = data.cvPath;
-      selectedJob.cover_file = data.coverPath;
-      selectedJob.fit_score = data.tailored_score || data.fit_score;
-      selectedJob.baseline_score = data.baseline_score;
-      selectedJob.tailored_score = data.tailored_score;
-      selectedJob.is_deep_tailored = data.is_deep_tailored ?? isDeepTailor;
-      selectedJob.tailor_report = data.tailorReport;
-      if (data.user_instructions !== undefined) {
-        selectedJob.user_instructions = data.user_instructions;
+      const updatedJob = {
+        ...job,
+        status: data.status || "drafted",
+        cv_file: data.cvPath,
+        cover_file: data.coverPath,
+        cv_english_file: data.cvEnglishPath || "",
+        cover_english_file: data.coverEnglishPath || "",
+        resume_language: data.language,
+        resume_language_name: data.languageName,
+        fit_score: data.tailored_score ?? data.fit_score,
+        baseline_score: data.baseline_score,
+        base_cv_score: data.base_cv_score,
+        tailored_score: data.tailored_score,
+        ats_score_check: data.ats_score_check,
+        is_deep_tailored: data.is_deep_tailored ?? isDeepTailor,
+        tailor_report: data.tailorReport,
+        analysis: data.analysis || job.analysis,
+        baseline_analysis: data.baselineAnalysis || job.baseline_analysis,
+      };
+      const jobs = profileJobsCache[profileId] || (activeProfile?.id === profileId ? allJobs : []);
+      const cachedJob = jobs.find(item => item.id === job.id) || job;
+      Object.assign(cachedJob, { ...updatedJob, user_instructions: cachedJob.user_instructions });
+      if (activeProfile?.id === profileId) renderJobs();
+      if (sameSelection()) {
+        activeTailoredData = { ...data, jobId: job.id, profileId };
+        selectJob(cachedJob);
       }
-      if (data.analysis) {
-        selectedJob.analysis = data.analysis;
-      }
-      if (data.baselineAnalysis) {
-        selectedJob.baseline_analysis = data.baselineAnalysis;
-      }
-      data.jobId = selectedJob.id;
-      activeTailoredData = data;
-      renderJobs();
-      selectJob(selectedJob);
-      const scoreNote = data.baseline_score && data.tailored_score
-        ? ` (${data.baseline_score}% Baseline ➔ ${data.tailored_score}% Tailored ATS)`
-        : ` (${selectedJob.fit_score}% Match)`;
+      const scoreNote = Number.isFinite(data.base_cv_score) && Number.isFinite(data.tailored_score)
+        ? ` (Base CV ${data.base_cv_score}% · Tailored CV ${data.tailored_score}%)`
+        : ` (${updatedJob.fit_score}% Match)`;
       
       const r = data.tailorReport;
       let toastMsg = "";
-      if (r && !r.isAiSuccess && r.engine !== "builtin") {
-        toastMsg = `⚠️ AI Offline · Generated using Local Fallback for ${selectedJob.company}${scoreNote}`;
-      } else if (r?.engineNotice) {
+      if (r?.engineNotice) {
         const addedMsg = r.skillsAdded && r.skillsAdded.length ? ` · Aligned ${r.skillsAdded.length} skills` : "";
         const desigMsg = r.designation ? ` (${r.designation})` : "";
-        toastMsg = `${r.engineNotice}: ${selectedJob.company}${desigMsg}${scoreNote}${addedMsg}!`;
+        toastMsg = `${r.engineNotice}: ${job.company}${desigMsg}${scoreNote}${addedMsg}!`;
       } else {
-        const deepTag = selectedJob.is_deep_tailored ? "Deep AI Matched " : "";
-        toastMsg = `✨ ${deepTag}ATS CV & Cover Letter generated for ${selectedJob.company}${scoreNote}!`;
+        const deepTag = updatedJob.is_deep_tailored ? "Deep AI Matched " : "";
+        toastMsg = `✨ ${deepTag}ATS CV & Cover Letter generated for ${job.company}${scoreNote}!`;
       }
-      showToast(toastMsg);
+      const unplaced = r?.unplacedExperienceKeywords || [];
+      const review = r?.instructionChecks?.find(check => check.status === "needs_review");
+      showToast(data.ats_score_check?.outcome === "kept_base"
+        ? `The rewrite scored lower. Kept the base CV at ${data.base_cv_score}%.`
+        : r?.deepRewriteStatus === "fallback" ? r.engineNotice : review ? `Review this instruction in the draft: ${review.instruction}.`
+        : unplaced.length ? `${r?.declaredSkills?.length ? "Included your declared skills. " : ""}No existing work task supported: ${unplaced.join(", ")}.` : toastMsg);
     } else {
       clearTailoringStepTimers();
       isTailoringActive = false;
-      showToast(data.error || "Failed to tailor application");
-      studioContent.innerHTML = `
-        <div class="tailoring-loader-card" style="border-color: rgba(239, 68, 68, 0.45);">
-          <div class="tailoring-pulse-icon" style="background: rgba(239, 68, 68, 0.15); border-color: rgba(239, 68, 68, 0.4); color: #ef4444;">⚠️</div>
-          <div class="tailoring-loader-title">Tailoring Could Not Complete</div>
-          <div class="tailoring-loader-subtitle">${escapeHtml(data.error || "An error occurred while generating the resume.")}</div>
-          <button class="btn-primary btn-action" onclick="tailorCurrentJob()" style="margin-top: 14px;">
-            <span>↺ Retry Tailoring</span>
-          </button>
-        </div>
-      `;
+      const needsDecisionPopup = !bypassPolicy && (data.code === "policy_bypass_required" || data.code === "ats_score_regression");
+      if (needsDecisionPopup && sameSelection() && typeof window.openPolicyDecisionModal === "function") {
+        if (job.cv_file) {
+          await renderCVTab();
+        } else {
+          studioContent.innerHTML = `
+            <div class="tailoring-loader-card">
+              <div class="tailoring-pulse-icon">⚠️</div>
+              <div class="tailoring-loader-title">Confirmation Required</div>
+              <div class="tailoring-loader-subtitle">${escapeHtml(data.error || "Please confirm whether to bypass the authoring policy.")}</div>
+              <button class="btn-primary btn-action" onclick="tailorCurrentJob(true, ${isDeepTailor}, true)" style="margin-top: 14px;">
+                <span>Apply &amp; Bypass Policy</span>
+              </button>
+            </div>
+          `;
+        }
+        window.openPolicyDecisionModal({
+          jobId: job.id,
+          profileId,
+          isDeepTailor,
+          code: data.code,
+          title: data.title,
+          message: data.error,
+          reasons: data.reasons,
+          atsNotice: data.atsNotice,
+        });
+      } else {
+        showToast(data.error || "Failed to tailor application");
+        if (sameSelection() && data.code === "ats_score_regression" && job.cv_file) {
+          await renderCVTab();
+        } else if (sameSelection()) studioContent.innerHTML = `
+          <div class="tailoring-loader-card" style="border-color: rgba(239, 68, 68, 0.45);">
+            <div class="tailoring-pulse-icon" style="background: rgba(239, 68, 68, 0.15); border-color: rgba(239, 68, 68, 0.4); color: #ef4444;">⚠️</div>
+            <div class="tailoring-loader-title">Tailoring Could Not Complete</div>
+            <div class="tailoring-loader-subtitle">${escapeHtml(data.error || "An error occurred while generating the resume.")}</div>
+            <button class="btn-primary btn-action" onclick="tailorCurrentJob(true, ${isDeepTailor})" style="margin-top: 14px;">
+              <span>↺ Retry Tailoring</span>
+            </button>
+          </div>
+        `;
+      }
     }
   } catch (err) {
     console.error(err);
     clearTailoringStepTimers();
     isTailoringActive = false;
     showToast("Error during tailoring");
-    studioContent.innerHTML = `
+    if (sameSelection()) studioContent.innerHTML = `
       <div class="tailoring-loader-card" style="border-color: rgba(239, 68, 68, 0.45);">
         <div class="tailoring-pulse-icon" style="background: rgba(239, 68, 68, 0.15); border-color: rgba(239, 68, 68, 0.4); color: #ef4444;">⚠️</div>
         <div class="tailoring-loader-title">Network or Engine Error</div>
         <div class="tailoring-loader-subtitle">Could not connect to the tailoring service. Please try again.</div>
-        <button class="btn-primary btn-action" onclick="tailorCurrentJob()" style="margin-top: 14px;">
+        <button class="btn-primary btn-action" onclick="tailorCurrentJob(true, ${isDeepTailor})" style="margin-top: 14px;">
           <span>↺ Retry Tailoring</span>
         </button>
       </div>
@@ -5970,154 +6268,145 @@ async function tailorCurrentJob(force = true, customInstructions = null) {
     clearTailoringStepTimers();
     isTailoringActive = false;
     tailoringStartedAt = 0;
+    tailoringTarget = null;
+    if (btnEmptyTailor) btnEmptyTailor.disabled = false;
     btnTailor.disabled = false;
+    if (deepButton) deepButton.disabled = false;
     updateTailorBtnLabel();
   }
 }
 
 async function downloadPDF(type, saveToDownloads = true) {
   if (!selectedJob) return;
-
-  const isDual = activeTailoredData && activeTailoredData.jobId === selectedJob.id && activeTailoredData.hasDualLanguage;
-  let docPath = "";
-  if (type === "cover") {
-    docPath = (isDual && currentDocLang === "english" && activeTailoredData.coverEnglishPath)
-      ? activeTailoredData.coverEnglishPath
-      : (selectedJob.cover_file || "");
-  } else {
-    docPath = (isDual && currentDocLang === "english" && activeTailoredData.cvEnglishPath)
-      ? activeTailoredData.cvEnglishPath
-      : (selectedJob.cv_file || "");
-  }
-
-  // Check if live editor textarea exists and has user edits
-  const editorEl = document.getElementById(`latexTextarea_${type}`);
-  let codeToCompile = (editorEl && typeof editorEl.value === "string" && editorEl.value.trim().length > 50)
-    ? editorEl.value
-    : "";
-
-  const activeEditorSaver = window[`__saveLatexEditor_${type}`];
-  if (typeof activeEditorSaver === "function") {
-    await activeEditorSaver();
-  }
-
-  // If live editor had edits, persist to disk directly
-  if (codeToCompile && docPath) {
-    try {
-      await fetch("/api/document", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: docPath, content: codeToCompile })
-      });
-    } catch {}
-  }
-
+  const filename = currentPdfFilename(type);
+  const shortExportName = type === "cover"
+    ? `${safePdfPart(activeProfile?.name, "candidate")}_coverletter.pdf`
+    : `${safePdfPart(activeProfile?.name, "candidate")}_CV.pdf`;
+  const profileId = activeProfile?.id;
+  const jobId = selectedJob.id;
+  const { path: docPath } = applicationDocument(type);
   if (!docPath) {
-    showToast("Please tailor the application first to generate LaTeX.");
+    showToast("Please tailor the application first.");
     return;
   }
 
-  showToast("Preparing document export...");
+  const editor = document.getElementById(`latexTextarea_${type}`);
+  let codeToCompile = editor?.value?.trim() ? editor.value : "";
+  const saveEditor = editor && window[`__saveLatexEditor_${type}`];
+  let editorSaveFailed = false;
+
+  showToast(saveToDownloads ? "Preparing document export…" : "Preparing PDF preview…");
 
   try {
-    // If we do not have code from the live editor, fetch fresh from disk with cache-busting
+    if (typeof saveEditor === "function") {
+      editorSaveFailed = await saveEditor() === false;
+    }
     if (!codeToCompile) {
       const docRes = await fetch(`/api/document?path=${encodeURIComponent(docPath)}&_t=${Date.now()}`, { cache: "no-store" });
       const docData = await docRes.json();
-      if (!docData.content) {
-        showToast("Could not read LaTeX source file");
+      if (!docRes.ok || !docData.content) {
+        showToast("Could not read the LaTeX source file.");
         return;
       }
       codeToCompile = docData.content;
     }
 
-    const filename = currentPdfFilename(type);
-
     const compileRes = await fetch("/api/compile", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ latexCode: codeToCompile, filename, kind: type })
+      body: JSON.stringify({ latexCode: codeToCompile, filename, kind: type, profileId, jobId })
     });
-
     const result = await compileRes.json();
-    if (result.success && result.repoPath) {
-      // 1. Copy PDF directly to the user's Downloads directory.
-      if (saveToDownloads) {
-        try {
-          const saveRes = await fetch("/api/save-to-downloads", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ path: result.repoPath, filename: result.filename, open: false })
-          });
-          const saveData = await saveRes.json();
-          if (saveData.success) {
-            showToast(`PDF saved to Downloads: ${result.filename}`);
-          }
-        } catch (saveErr) {
-          console.warn("Could not copy to Downloads:", saveErr);
-        }
+
+    if (!compileRes.ok || !result.success || !result.repoPath) {
+      const error = `PDF compilation failed. ${result.error || "Check the LaTeX source."}`;
+      if (!saveToDownloads || editorSaveFailed) {
+        showToast(editorSaveFailed ? `${error} The source edits are still unsaved.` : error);
+        return;
       }
 
-      // 2. Open PDF in the system viewer without navigating the app webview.
-      fetch("/api/open-file", {
+      const sourceName = shortExportName.replace(/\.pdf$/i, ".tex");
+      try {
+        const sourceRes = await fetch("/api/save-to-downloads", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: docPath, filename: sourceName, open: false, overwrite: false })
+        });
+        const sourceData = await sourceRes.json();
+        if (!sourceRes.ok || !sourceData.success) throw new Error(sourceData.error || "Could not save the source.");
+        showToast(`${error} LaTeX source saved to Downloads as ${sourceData.filename || sourceName}.`);
+      } catch (err) {
+        showToast(`${error} Could not save the LaTeX source to Downloads. ${err.message || err}`);
+      }
+      return;
+    }
+
+    const checks = result.atsValidation?.instructionChecks;
+    if (checks?.length && activeProfile?.id === profileId && selectedJob?.id === jobId && selectedJob.tailor_report) {
+      selectedJob.tailor_report.pdfInstructionChecks = checks;
+    }
+    const validation = result.atsValidation;
+    const validationMessage = validation?.status === "warning"
+      ? ` ATS text check found warnings. ${(validation.warnings || []).join(" ")}`
+      : validation?.status === "unavailable"
+        ? " ATS text verification was unavailable."
+        : validation?.status === "passed"
+          ? ` PDF text${checks?.length ? ` and ${checks.length} instruction checks` : " extraction checks"} passed.`
+          : "";
+
+    let exportedFilename = "";
+    if (saveToDownloads) {
+      const exportName = shortExportName;
+      const save = overwrite => fetch("/api/save-to-downloads", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: result.repoPath, filename: exportName, open: false, overwrite })
+      });
+      try {
+        let saveRes = await save(false);
+        if (saveRes.status === 409) {
+          if (!window.confirm(`Replace ${exportName} in Downloads?`)) {
+            showToast("Download cancelled. The existing file was kept.");
+            return;
+          }
+          saveRes = await save(true);
+        }
+        const saveData = await saveRes.json();
+        if (!saveRes.ok || !saveData.success) throw new Error(saveData.error || "Could not copy the file.");
+        exportedFilename = saveData.filename || exportName;
+      } catch (err) {
+        showToast(`PDF compiled, but could not be saved to Downloads. ${err.message || err}${validationMessage}`);
+        return;
+      }
+    }
+
+    const savedMessage = exportedFilename ? `PDF saved to Downloads as ${exportedFilename}.` : "";
+    try {
+      const openRes = await fetch("/api/open-file", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ path: result.repoPath })
-      }).catch(() => {});
-
-      if (result.atsValidation?.status === "warning") {
-        showToast(`PDF compiled with ATS warning: ${result.atsValidation.warnings.join(" ")}`);
-      } else if (result.atsValidation?.status === "unavailable") {
-        showToast("PDF compiled; ATS text verification was unavailable.");
-      } else if (result.atsValidation?.status === "passed") {
-        showToast(`PDF text extraction checks passed: ${result.filename}`);
-      } else {
-        showToast(`PDF compiled and opened: ${result.filename}`);
-      }
-    } else {
-      console.error("Compilation error:", result);
-      showToast(`PDF compilation failed: ${result.error || "Check LaTeX syntax"}`);
-      // Fallback: save .tex source directly
-      try {
-        await fetch("/api/save-to-downloads", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ path: docPath, filename: filename.replace(/\.pdf$/i, ".tex"), open: false })
-        });
-        showToast(`Saved LaTeX source to Downloads: ${filename.replace(/\.pdf$/i, ".tex")}`);
-      } catch {}
+      });
+      const openData = await openRes.json();
+      if (!openRes.ok || !openData.success) throw new Error(openData.error || "Could not open the PDF.");
+      showToast(`${savedMessage || "PDF opened."}${validationMessage}`);
+    } catch (err) {
+      showToast(`${savedMessage || "PDF compiled."} Could not open it in the system viewer. ${err.message || err}${validationMessage}`);
     }
   } catch (err) {
-    console.error("Download PDF error:", err);
-    showToast(`⚠️ Document export error: ${err.message || err}`);
+    console.error("PDF export error:", err);
+    showToast(`Document export failed. ${err.message || err}`);
   }
 }
 
 async function openInPreview(type) {
-  if (!selectedJob) return;
-
-  const activeEditorSaver = window[`__saveLatexEditor_${type}`];
-  if (typeof activeEditorSaver === "function") {
-    await activeEditorSaver();
-  }
-  // Always compile the selected LaTeX source so Open cannot show a stale PDF
-  // from a different role or profile that reused an older output filename.
+  // Compile the selected source each time so preview shows the current edition.
   await downloadPDF(type, false);
 }
 
 async function revealInFinder(type) {
   if (!selectedJob) return;
-  let docPath = "";
-  const isDual = activeTailoredData && activeTailoredData.jobId === selectedJob.id && activeTailoredData.hasDualLanguage;
-  if (type === "cover") {
-    docPath = (isDual && currentDocLang === "english" && activeTailoredData.coverEnglishPath)
-      ? activeTailoredData.coverEnglishPath
-      : (selectedJob.cover_file || "");
-  } else {
-    docPath = (isDual && currentDocLang === "english" && activeTailoredData.cvEnglishPath)
-      ? activeTailoredData.cvEnglishPath
-      : (selectedJob.cv_file || "");
-  }
+  const { path: docPath } = applicationDocument(type);
   if (!docPath) {
     showToast("Please tailor the application first.");
     return;
@@ -6133,74 +6422,64 @@ async function revealInFinder(type) {
       body: JSON.stringify({ path: pdfPath })
     });
     const data = await res.json();
-    if (data.success) {
-      showToast("Shown in the system file browser");
-    } else {
-      await fetch("/api/reveal-file", {
+    if (!res.ok || !data.success) {
+      const sourceRes = await fetch("/api/reveal-file", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ path: docPath })
       });
-      showToast("Shown in the system file browser");
+      if (!sourceRes.ok || !(await sourceRes.json()).success) throw new Error("Document file unavailable.");
     }
+    showToast("Shown in the system file browser");
   } catch {
     showToast("Could not show the file in its folder");
   }
 }
 
-async function markCurrentJobApplied() {
-  if (!selectedJob) return;
+async function updatePostingStatus(job, status) {
+  const profileId = activeProfile?.id;
+  const res = await fetch("/api/status", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jobId: job.id,
+      profileId,
+      company: job.company,
+      role: job.title || job.role,
+      status,
+      url: job.url || ""
+    })
+  });
+  const data = await res.json();
+  if (!res.ok || !data.success) {
+    throw new Error(data.error || "Could not update the application status.");
+  }
 
-  const isCurrentlyApplied = selectedJob.status === "applied";
-  const newStatus = isCurrentlyApplied ? "new" : "applied";
-
-  try {
-    const res = await fetch("/api/status", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        jobId: selectedJob.id,
-        company: selectedJob.company,
-        role: selectedJob.title,
-        status: newStatus,
-        url: selectedJob.url || ""
-      })
-    });
-
-    const data = await res.json();
-    if (data.success) {
-      selectedJob.status = newStatus;
-      const selComp = (selectedJob.company || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-      const selTitle = (selectedJob.title || "").toLowerCase().replace(/[–—]/g, "-").replace(/[^a-z0-9]/g, "");
-      allJobs.forEach(j => {
-        const jComp = (j.company || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-        const jTitle = (j.title || "").toLowerCase().replace(/[–—]/g, "-").replace(/[^a-z0-9]/g, "");
-        if (j.id === selectedJob.id || (j.url && selectedJob.url && j.url === selectedJob.url) || (selComp && selTitle && jComp === selComp && jTitle === selTitle)) {
-          j.status = newStatus;
-        }
-      });
-      const appliedSvgCheck = document.getElementById("appliedSvgCheck");
-      const markAppliedText = document.getElementById("markAppliedText");
-      if (newStatus === "applied") {
-        if (appliedSvgCheck) appliedSvgCheck.style.display = "inline";
-        if (markAppliedText) markAppliedText.textContent = "Applied (Click to Unmark)";
-        btnMarkApplied.classList.add("btn-applied-active");
-        btnMarkApplied.disabled = false;
-        btnMarkApplied.title = "Marked as applied. Click to unmark and return to All Opportunities.";
-        showToast("Marked as applied! Moved to Applied & Active section.");
-      } else {
-        if (appliedSvgCheck) appliedSvgCheck.style.display = "none";
-        if (markAppliedText) markAppliedText.textContent = "Mark Applied";
-        btnMarkApplied.classList.remove("btn-applied-active");
-        btnMarkApplied.disabled = false;
-        btnMarkApplied.title = "Mark this vacancy as applied";
-        showToast("Unmarked as applied. Returned to All Opportunities.");
-      }
-      renderJobs();
-      updateBadgeCounts();
+  const sameProfile = activeProfile?.id === profileId;
+  const jobs = profileJobsCache[profileId] || (sameProfile ? allJobs : []);
+  const cachedJob = jobs.find(item => item.id === job.id) || job;
+  const statusFields = { status: data.status ?? status, ignored: (data.status ?? status) === "ignored" };
+  Object.assign(cachedJob, statusFields);
+  if (sameProfile) {
+    if (selectedJob?.id === job.id) {
+      Object.assign(selectedJob, statusFields);
+      updateApplicationStatusControls(selectedJob);
     }
+    renderJobs();
+    updateBadgeCounts();
+  }
+}
+
+async function markCurrentJobApplied() {
+  const job = selectedJob;
+  if (!job) return;
+
+  const newStatus = job.status === "applied" ? "new" : "applied";
+  try {
+    await updatePostingStatus(job, newStatus);
+    showToast(newStatus === "applied" ? "Job marked as applied." : "Job unmarked as applied.");
   } catch (err) {
-    showToast("Error updating application status");
+    showToast(err.message || "Error updating application status");
   }
 }
 
@@ -6213,63 +6492,10 @@ async function toggleCurrentJobIgnored(targetJob = null) {
   const newStatus = isCurrentlyIgnored ? (wasDrafted ? "drafted" : "new") : "ignored";
 
   try {
-    const res = await fetch("/api/status", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        jobId: job.id,
-        company: job.company,
-        role: job.title || job.role,
-        status: newStatus,
-        url: job.url || ""
-      })
-    });
-
-    const data = await res.json();
-    if (data.success) {
-      job.status = newStatus;
-      job.ignored = (newStatus === "ignored");
-      const selComp = (job.company || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-      const selTitle = (job.title || "").toLowerCase().replace(/[–—]/g, "-").replace(/[^a-z0-9]/g, "");
-      allJobs.forEach(j => {
-        const jComp = (j.company || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-        const jTitle = (j.title || "").toLowerCase().replace(/[–—]/g, "-").replace(/[^a-z0-9]/g, "");
-        if (j.id === job.id || (j.url && job.url && j.url === job.url) || (selComp && selTitle && jComp === selComp && jTitle === selTitle)) {
-          j.status = newStatus;
-          j.ignored = (newStatus === "ignored");
-        }
-      });
-
-      if (selectedJob && selectedJob.id === job.id) {
-        const btnIgnoreJob = document.getElementById("btnIgnoreJob");
-        const ignoreJobText = document.getElementById("ignoreJobText");
-        const ignoreJobSvg = document.getElementById("ignoreJobSvg");
-        if (btnIgnoreJob && ignoreJobText) {
-          if (newStatus === "ignored") {
-            ignoreJobText.textContent = "Unignore";
-            btnIgnoreJob.classList.add("btn-ignored-active");
-            btnIgnoreJob.title = "Restore this role back to active discovery feeds";
-            if (ignoreJobSvg) ignoreJobSvg.innerHTML = `<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>`;
-          } else {
-            ignoreJobText.textContent = "Ignore";
-            btnIgnoreJob.classList.remove("btn-ignored-active");
-            btnIgnoreJob.title = "Hide expired or unwanted role from active feeds (moves to Ignored section)";
-            if (ignoreJobSvg) ignoreJobSvg.innerHTML = `<circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/>`;
-          }
-        }
-      }
-
-      renderJobs();
-      updateBadgeCounts();
-
-      if (newStatus === "ignored") {
-        showToast("🚫 Job marked as ignored. Moved to Ignored section.");
-      } else {
-        showToast("✨ Job unignored. Restored to active feeds.");
-      }
-    }
+    await updatePostingStatus(job, newStatus);
+    showToast(newStatus === "ignored" ? "Job moved to Ignored." : "Job restored to the feed.");
   } catch (err) {
-    showToast("Error updating ignore status");
+    showToast(err.message || "Error updating ignore status");
   }
 }
 

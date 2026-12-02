@@ -29,7 +29,7 @@ export interface TaxonomyKnowledge {
   version: number;
   updatedAt: string;
   domains: Record<string, DomainDefinition>;
-  learnedSkills: Record<string, { category: string; domain?: string }>;
+  learnedSkills: Record<string, { category: string; domain?: string; categoriesByDomain?: Record<string, string> }>;
   learnedAliases: Record<string, string>;
 }
 
@@ -44,6 +44,8 @@ export const TECH_CATEGORY_LABELS: Record<string, string> = {
   security: "Security & Compliance",
   languages: "Languages & Frameworks",
   databases: "Databases & Storage",
+  professional: "Professional Skills",
+  specialist: "Specialist Skills",
   tools: "Tools & Automation",
 };
 
@@ -215,8 +217,16 @@ export class TaxonomyStore {
     return this.knowledge.domains;
   }
 
-  public getLearnedSkill(skillLower: string): { category: string; domain?: string } | undefined {
-    return this.knowledge.learnedSkills[skillLower];
+  public getLearnedSkill(skillLower: string, domain?: string): { category: string; domain?: string } | undefined {
+    const mapping = this.knowledge.learnedSkills[skillLower.trim().toLowerCase()];
+    if (!mapping) return undefined;
+    const domainKey = domain?.trim().toLowerCase();
+    if (domainKey) {
+      const scopedCategory = mapping.categoriesByDomain?.[domainKey];
+      if (scopedCategory) return { category: scopedCategory, domain: domainKey };
+      if (mapping.domain && mapping.domain.toLowerCase() !== domainKey) return undefined;
+    }
+    return { category: mapping.category, domain: mapping.domain };
   }
 
   public getAllLearnedSkills(): Record<string, { category: string; domain?: string }> {
@@ -224,21 +234,38 @@ export class TaxonomyStore {
   }
 
   public recordLearnedSkill(skill: string, category: string, domain?: string): void {
-    const lower = skill.trim().toLowerCase();
-    if (!lower || !category) return;
-    this.knowledge.learnedSkills[lower] = { category: category.trim(), domain };
+    if (!this.mergeLearnedSkill(skill, category, domain)) return;
     this.save();
   }
 
   public recordLearnedSkills(items: Array<{ skill: string; category: string; domain?: string }>): void {
     let changed = false;
     for (const item of items) {
-      if (!item.skill || !item.category) continue;
-      const lower = item.skill.trim().toLowerCase();
-      this.knowledge.learnedSkills[lower] = { category: item.category.trim(), domain: item.domain };
-      changed = true;
+      changed = this.mergeLearnedSkill(item.skill, item.category, item.domain) || changed;
     }
     if (changed) this.save();
+  }
+
+  private mergeLearnedSkill(skill: string, category: string, domain?: string): boolean {
+    const lower = skill.trim().toLowerCase();
+    const cleanCategory = category.trim();
+    if (!lower || !cleanCategory) return false;
+    const domainKey = domain?.trim().toLowerCase();
+    const existing = this.knowledge.learnedSkills[lower];
+    if (domainKey) {
+      if (existing?.categoriesByDomain?.[domainKey] === cleanCategory ||
+        (!existing?.categoriesByDomain?.[domainKey] && existing?.domain?.toLowerCase() === domainKey && existing.category === cleanCategory)) return false;
+      const categoriesByDomain = { ...(existing?.categoriesByDomain || {}), [domainKey]: cleanCategory };
+      this.knowledge.learnedSkills[lower] = {
+        category: existing?.category || cleanCategory,
+        domain: existing?.domain || domainKey,
+        categoriesByDomain,
+      };
+    } else {
+      if (existing?.category === cleanCategory && !existing.domain) return false;
+      this.knowledge.learnedSkills[lower] = { category: cleanCategory, categoriesByDomain: existing?.categoriesByDomain };
+    }
+    return true;
   }
 }
 
@@ -321,11 +348,31 @@ export function calculateTotalYearsExperience(
  * Standardizes technology naming & casing.
  */
 export function formatTechnologyName(raw: string): string {
-  const t = raw.trim();
+  const unmatched = new Set<number>();
+  const openings: number[] = [];
+  for (let index = 0; index < raw.length; index++) {
+    if (raw[index] === "(") openings.push(index);
+    else if (raw[index] === ")") {
+      if (openings.length) openings.pop();
+      else unmatched.add(index);
+    }
+  }
+  openings.forEach(index => unmatched.add(index));
+  const t = raw.split("").filter((_, index) => !unmatched.has(index)).join("").replace(/\s{2,}/g, " ").trim();
   if (!t) return "";
 
   const exactMap: Record<string, string> = {
     "aws": "AWS",
+    "api": "API",
+    "api gateway": "API Gateway",
+    "aws bedrock": "AWS Bedrock",
+    "amazon bedrock": "AWS Bedrock",
+    "postgres": "PostgreSQL",
+    "postgresql": "PostgreSQL",
+    "kafka": "Apache Kafka",
+    "apache kafka": "Apache Kafka",
+    "secrets manager": "Secrets Manager",
+    "ssm parameter store": "SSM Parameter Store",
     "gcp": "GCP",
     "azure": "Azure",
     "k8s": "Kubernetes",
@@ -404,6 +451,10 @@ export function formatTechnologyName(raw: string): string {
     ".net": ".NET",
     "dotnet": ".NET",
     "rest api": "REST APIs",
+    "rest apis": "REST APIs",
+    "restapi": "REST APIs",
+    "restful api": "REST APIs",
+    "restful apis": "REST APIs",
     "graphql": "GraphQL",
     // QA & Testing
     "selenium": "Selenium",
@@ -448,8 +499,12 @@ export function classifySkill(
   const formatted = formatTechnologyName(skill);
   const lower = formatted.toLowerCase();
 
+  if (["communication", "collaboration", "leadership", "mentoring", "ownership", "problem solving", "teamwork", "adaptability", "flexibility", "stakeholder management"].includes(lower)) {
+    return { category: "professional", formatted };
+  }
+
   // 1. Check local learned skills store (AI-learned mappings)
-  const learned = taxonomyStore.getLearnedSkill(lower);
+  const learned = taxonomyStore.getLearnedSkill(lower, domainContext);
   if (learned) {
     return { category: learned.category, formatted };
   }
@@ -601,6 +656,11 @@ export function classifySkill(
     return { category: "security", formatted };
   }
 
+  // Keep database products together instead of filing them under languages.
+  if (/\b(?:postgresql|postgres|mysql|sqlite|mongodb|redis|dynamodb|cassandra|elasticsearch|sql\s*server|couchbase|mariadb|oracle|snowflake|redshift|bigquery)\b/i.test(lower)) {
+    return { category: "databases", formatted };
+  }
+
   // Languages & Frameworks
   if (
     /(?:^|\W)(?:c#|c\+\+|\.net)(?:$|\W)/i.test(lower) ||
@@ -645,15 +705,28 @@ export function unwrapCompoundSkills(rawSkill: string): string[] {
 
     const crossCategoryCount = [hasContainers, hasIac, hasCicd, hasMonitoring, hasSecurity, hasLanguages].filter(Boolean).length;
 
-    if (crossCategoryCount >= 2) {
-      const items = inner.split(/,(?![^(]*\))/g).map(s => s.trim()).filter(Boolean);
+    if (crossCategoryCount >= 2 || (/^(?:aws|amazon|azure|gcp)$/i.test(prefix) && inner.includes(","))) {
+      const items: string[] = [];
+      let itemStart = 0;
+      let depth = 0;
+      for (let index = 0; index < inner.length; index++) {
+        if (inner[index] === "(") depth++;
+        else if (inner[index] === ")") depth = Math.max(0, depth - 1);
+        else if (inner[index] === "," && depth === 0) {
+          const item = inner.slice(itemStart, index).trim();
+          if (item) items.push(item);
+          itemStart = index + 1;
+        }
+      }
+      const finalItem = inner.slice(itemStart).trim();
+      if (finalItem) items.push(finalItem);
       const results: string[] = [];
 
       if (/^(?:aws|amazon|azure|gcp)$/i.test(prefix)) {
         const cloudServices: string[] = [];
         for (const item of items) {
           const lowerItem = item.toLowerCase();
-          const isNativeCloudService = /^(?:eks|ec2|vpc|rds|lambda|nlb|alb|nlb\/alb|cloudfront|s3|iam|irsa|iam\/irsa|route53|secrets\s*manager|ssm|parameter\s*store|sqs|sns|fargate|ecs|cloudwatch)$/i.test(lowerItem);
+          const isNativeCloudService = /^(?:eks|ec2|vpc|rds|lambda|nlb|alb|nlb\/alb|cloudfront|s3|iam|irsa|iam\/irsa|route53|secrets\s*manager|ssm(?:\s+parameter\s+store)?|parameter\s*store|sqs|sns|fargate|ecs|cloudwatch)$/i.test(lowerItem);
           if (isNativeCloudService) {
             cloudServices.push(item);
           } else {
@@ -764,11 +837,21 @@ export function sanitizeAndCategorizeSkills(
  * Aligns candidate skills for any target domain.
  * Adds job keywords only when candidate evidence supports them, then classifies them into ATS categories.
  */
+const BEHAVIORAL_SKILLS = new Set([
+  "communication", "collaboration", "leadership", "mentoring", "ownership",
+  "problem solving", "teamwork", "adaptability", "flexibility", "stakeholder management",
+]);
+
+export function isBehavioralSkill(term: string): boolean {
+  return BEHAVIORAL_SKILLS.has(term.trim().toLowerCase());
+}
+
 export function alignSkillsForJob(
   skills: Record<string, string[]>,
   _jdText: string,
   gapKeywords: string[] = [],
-  domainContext: string = "devops"
+  domainContext: string = "devops",
+  rememberClassification = true,
 ): {
   skills: Record<string, string[]>;
   addedSkills: string[];
@@ -780,17 +863,10 @@ export function alignSkillsForJob(
 
   const existingCategories = Object.keys(result);
 
-  // Classify and distribute job-specific keywords into the appropriate categories
-  const behavioralTerms = new Set([
-    "communication", "collaboration", "leadership", "mentoring", "ownership",
-    "problem solving", "teamwork", "adaptability", "flexibility", "stakeholder management"
-  ]);
-
   for (const gap of gapKeywords) {
     const rawGap = (gap || "").trim();
     if (!rawGap || rawGap.length < 2) continue;
-    const lowerGap = rawGap.toLowerCase();
-    if (behavioralTerms.has(lowerGap)) continue;
+    if (isBehavioralSkill(rawGap)) continue;
     const { category, formatted } = classifySkill(rawGap, domainContext, existingCategories);
     const targetCat = category;
 
@@ -807,7 +883,7 @@ export function alignSkillsForJob(
       bridgedGaps.push(rawGap);
 
       // Teach the local taxonomy store
-      taxonomyStore.recordLearnedSkill(formatted, targetCat, domainContext);
+      if (rememberClassification) taxonomyStore.recordLearnedSkill(formatted, targetCat, domainContext);
     }
   }
 
