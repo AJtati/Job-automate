@@ -612,24 +612,59 @@ function setupEventListeners() {
   btnSaveCustomInstructions?.addEventListener("click", () => saveInstructions(false));
   btnSaveAndTailorInstructions?.addEventListener("click", () => saveInstructions(true));
 
-  // Policy Bypass Decision Modal
+  // Policy Bypass & Instruction Conflict Decision Modal
   const policyDecisionModal = document.getElementById("policyDecisionModal");
   const btnClosePolicyDecisionModal = document.getElementById("btnClosePolicyDecisionModal");
   const btnCancelPolicyDecision = document.getElementById("btnCancelPolicyDecision");
+  const btnKeepGlobalConflict = document.getElementById("btnKeepGlobalConflict");
+  const btnUseJobConflict = document.getElementById("btnUseJobConflict");
+  const btnCombineConflict = document.getElementById("btnCombineConflict");
   const btnApplyPolicyDecision = document.getElementById("btnApplyPolicyDecision");
   const policyDecisionTitle = document.getElementById("policyDecisionTitle");
   const policyDecisionMessage = document.getElementById("policyDecisionMessage");
+  const policyDecisionPlan = document.getElementById("policyDecisionPlan");
+  const policyDecisionCombined = document.getElementById("policyDecisionCombined");
+  const policyDecisionConflicts = document.getElementById("policyDecisionConflicts");
   const policyDecisionReasons = document.getElementById("policyDecisionReasons");
   const policyDecisionAtsNote = document.getElementById("policyDecisionAtsNote");
   let pendingPolicyDecision = null;
 
   window.openPolicyDecisionModal = (decision) => {
     pendingPolicyDecision = decision;
+    const isConflict = decision?.code === "instruction_conflict";
     if (policyDecisionTitle) {
-      policyDecisionTitle.textContent = decision?.title || "⚠️ Authoring Policy Confirmation";
+      policyDecisionTitle.textContent = decision?.title || (isConflict ? "⚖️ Combine or Choose Conflicting Instructions" : "⚠️ Authoring Policy Confirmation");
     }
     if (policyDecisionMessage) {
-      policyDecisionMessage.textContent = decision?.message || "Your instructions require bypassing strict authoring policy.";
+      policyDecisionMessage.textContent = decision?.message || (isConflict
+        ? "Your global and job-specific instructions overlap or conflict. Use the AI Combined Solution to follow both together, or pick one side."
+        : "Your instructions require bypassing strict authoring policy.");
+    }
+    if (policyDecisionPlan) {
+      const plan = isConflict && Array.isArray(decision?.plan) ? decision.plan.filter(Boolean) : [];
+      policyDecisionPlan.innerHTML = plan.length
+        ? `<div style="font-weight: 600; color: var(--text-primary); margin-bottom: 4px;">AI Plan Preview</div><ul style="margin: 0 0 0 16px; padding: 0;">${plan.map(p => `<li>${escapeHtml(p)}</li>`).join("")}</ul>`
+        : "";
+      policyDecisionPlan.style.display = plan.length ? "block" : "none";
+    }
+    if (policyDecisionCombined) {
+      const combinedText = isConflict && typeof decision?.combinedSummary === "string" ? decision.combinedSummary.trim() : "";
+      policyDecisionCombined.innerHTML = combinedText
+        ? `<div style="font-weight: 600; margin-bottom: 4px;">Recommended: AI Combined Solution</div><div>${escapeHtml(combinedText)}</div>`
+        : "";
+      policyDecisionCombined.style.display = combinedText ? "block" : "none";
+    }
+    if (policyDecisionConflicts) {
+      const conflicts = isConflict && Array.isArray(decision?.conflicts) ? decision.conflicts.filter(Boolean) : [];
+      policyDecisionConflicts.innerHTML = conflicts.map(c => `
+        <div style="border: 1px solid var(--border-subtle); border-radius: 8px; padding: 8px 10px; margin-bottom: 6px; font-size: 12px; line-height: 1.45;">
+          <div style="font-weight: 600; color: var(--text-primary); margin-bottom: 4px;">${escapeHtml(c.topic || "Instruction Conflict")}</div>
+          <div style="color: var(--text-secondary);"><strong>Global rule:</strong> ${escapeHtml(c.globalRule || "")}</div>
+          <div style="color: var(--text-secondary);"><strong>Job rule:</strong> ${escapeHtml(c.jobRule || "")}</div>
+          ${c.combinedSolution ? `<div style="color: var(--text-primary); margin-top: 3px;"><strong>Combined:</strong> ${escapeHtml(c.combinedSolution)}</div>` : ""}
+        </div>
+      `).join("");
+      policyDecisionConflicts.style.display = conflicts.length ? "block" : "none";
     }
     if (policyDecisionReasons) {
       const reasons = Array.isArray(decision?.reasons) ? decision.reasons.filter(Boolean) : [];
@@ -639,23 +674,44 @@ function setupEventListeners() {
     if (policyDecisionAtsNote) {
       policyDecisionAtsNote.textContent = decision?.atsNotice || "PDF styling, ATS-friendly single-column layout, and text parsing checks remain enforced.";
     }
+    if (btnCancelPolicyDecision) btnCancelPolicyDecision.textContent = isConflict ? "Cancel" : "Keep Policy";
+    if (btnKeepGlobalConflict) btnKeepGlobalConflict.style.display = isConflict ? "inline-flex" : "none";
+    if (btnUseJobConflict) btnUseJobConflict.style.display = isConflict ? "inline-flex" : "none";
+    if (btnCombineConflict) btnCombineConflict.style.display = isConflict ? "inline-flex" : "none";
+    if (btnApplyPolicyDecision) btnApplyPolicyDecision.style.display = isConflict ? "none" : "inline-flex";
     if (policyDecisionModal) policyDecisionModal.style.display = "flex";
   };
 
   const closePolicyDecisionModal = (cancelled = false) => {
+    const prev = pendingPolicyDecision;
     pendingPolicyDecision = null;
     if (policyDecisionModal) policyDecisionModal.style.display = "none";
-    if (cancelled) showToast("Kept existing CV with strict authoring policy.");
+    if (cancelled) {
+      showToast(prev?.code === "instruction_conflict" ? "Cancelled tailoring so you can adjust instructions." : "Kept existing CV with strict authoring policy.");
+    }
+  };
+
+  const resolveConflictDecision = (resolution) => {
+    const decision = pendingPolicyDecision;
+    closePolicyDecisionModal(false);
+    if (!decision) return;
+    if (selectedJob?.id === decision.jobId && activeProfile?.id === decision.profileId && !isTailoringActive) {
+      const plan = resolution === "combine" ? (decision.combinedSummary || "") : "";
+      tailorCurrentJob(true, Boolean(decision.isDeepTailor), Boolean(decision.bypassPolicy), resolution, plan);
+    }
   };
 
   btnClosePolicyDecisionModal?.addEventListener("click", () => closePolicyDecisionModal(true));
   btnCancelPolicyDecision?.addEventListener("click", () => closePolicyDecisionModal(true));
+  btnKeepGlobalConflict?.addEventListener("click", () => resolveConflictDecision("keep_global"));
+  btnUseJobConflict?.addEventListener("click", () => resolveConflictDecision("use_job"));
+  btnCombineConflict?.addEventListener("click", () => resolveConflictDecision("combine"));
   btnApplyPolicyDecision?.addEventListener("click", () => {
     const decision = pendingPolicyDecision;
     closePolicyDecisionModal(false);
     if (!decision) return;
     if (selectedJob?.id === decision.jobId && activeProfile?.id === decision.profileId && !isTailoringActive) {
-      tailorCurrentJob(true, Boolean(decision.isDeepTailor), true);
+      tailorCurrentJob(true, Boolean(decision.isDeepTailor), true, decision.conflictResolution || "", decision.conflictPlan || "");
     }
   });
 
@@ -6094,7 +6150,7 @@ function renderTailoringProgressCard() {
   });
 }
 
-async function tailorCurrentJob(force = true, isDeepTailor = false, bypassPolicy = false) {
+async function tailorCurrentJob(force = true, isDeepTailor = false, bypassPolicy = false, conflictResolution = "", conflictPlan = "") {
   if (!selectedJob || isTailoringActive) return;
 
   const job = selectedJob;
@@ -6148,7 +6204,9 @@ async function tailorCurrentJob(force = true, isDeepTailor = false, bypassPolicy
         keySkills: job.key_skills || [],
         force: Boolean(force),
         deepTailor: isDeepTailor,
-        bypassPolicy: Boolean(bypassPolicy)
+        bypassPolicy: Boolean(bypassPolicy),
+        ...(conflictResolution ? { conflictResolution } : {}),
+        ...(conflictPlan ? { conflictPlan } : {})
       })
     });
 
@@ -6207,10 +6265,30 @@ async function tailorCurrentJob(force = true, isDeepTailor = false, bypassPolicy
     } else {
       clearTailoringStepTimers();
       isTailoringActive = false;
-      const needsDecisionPopup = !bypassPolicy && (data.code === "policy_bypass_required" || data.code === "ats_score_regression");
+      const isConflictPopup = !conflictResolution && data.code === "instruction_conflict";
+      const needsDecisionPopup = isConflictPopup || (!bypassPolicy && (data.code === "policy_bypass_required" || data.code === "ats_score_regression"));
       if (needsDecisionPopup && sameSelection() && typeof window.openPolicyDecisionModal === "function") {
         if (job.cv_file) {
           await renderCVTab();
+        } else if (isConflictPopup) {
+          studioContent.innerHTML = `
+            <div class="tailoring-loader-card">
+              <div class="tailoring-pulse-icon">⚖️</div>
+              <div class="tailoring-loader-title">Combine or Choose Conflicting Instructions</div>
+              <div class="tailoring-loader-subtitle">${escapeHtml(data.combinedSummary || data.error || "Choose the AI Combined Solution or pick one rule.")}</div>
+              <div style="display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 14px;">
+                <button class="btn-secondary btn-action" onclick="tailorCurrentJob(true, ${isDeepTailor}, ${Boolean(bypassPolicy)}, 'keep_global')">
+                  <span>Keep Global Rule</span>
+                </button>
+                <button class="btn-secondary btn-action" onclick="tailorCurrentJob(true, ${isDeepTailor}, ${Boolean(bypassPolicy)}, 'use_job')">
+                  <span>Use Job-Specific Rule</span>
+                </button>
+                <button class="btn-primary btn-action" onclick="tailorCurrentJob(true, ${isDeepTailor}, ${Boolean(bypassPolicy)}, 'combine')">
+                  <span>Use AI Combined Solution</span>
+                </button>
+              </div>
+            </div>
+          `;
         } else {
           studioContent.innerHTML = `
             <div class="tailoring-loader-card">
@@ -6227,9 +6305,15 @@ async function tailorCurrentJob(force = true, isDeepTailor = false, bypassPolicy
           jobId: job.id,
           profileId,
           isDeepTailor,
+          bypassPolicy: Boolean(bypassPolicy),
+          conflictResolution: conflictResolution || "",
+          conflictPlan: conflictPlan || "",
           code: data.code,
           title: data.title,
           message: data.error,
+          plan: data.plan,
+          combinedSummary: data.combinedSummary || "",
+          conflicts: data.conflicts,
           reasons: data.reasons,
           atsNotice: data.atsNotice,
         });

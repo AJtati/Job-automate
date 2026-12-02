@@ -771,16 +771,19 @@ export function applyUserInstructionsToCoverLetter(
   }
 
   // 4. Specific custom line/phrase requested ("just say ...", "say ...", "mention ...", "add ...")
-  const justSayMatch = inst.match(/\b(?:just say|say that|say|mention that)\s*[:,]?\s*["']?([^.,;\n]+?)(?:,\s*(?:also|and)|(?:\s+also|\s+and\s+(?:add|mention|highlight))|[.;\n]|$)/i);
-  if (justSayMatch) {
+  const justSayRe = /\b(?:just say|say that|say|mention that)\s*[:,]?\s*["']?([^.,;\n]+?)(?:,\s*(?:also|and)|(?:\s+also|\s+and\s+(?:add|mention|highlight))|[.;\n]|$)/gi;
+  for (const justSayMatch of inst.matchAll(justSayRe)) {
+    const prefix = inst.slice(Math.max(0, (justSayMatch.index ?? 0) - 24), justSayMatch.index ?? 0);
+    if (/\b(?:never|do\s+not|don['’]?t|avoid|without|no|omit|remove)\s*$/i.test(prefix)) continue;
     const rawPhrase = justSayMatch[1].trim();
     const isEksUpgradePhrase = /eks|upgrade/i.test(rawPhrase);
-    if (rawPhrase.length > 5 && !/dont|don't|do not|omit|remove/i.test(rawPhrase) && (!isEksUpgradePhrase || !handledUpgradeReplacement)) {
+    if (rawPhrase.length > 5 && !/\b(?:dont|don['’]?t|do not|never|omit|remove)\b/i.test(rawPhrase) && (!isEksUpgradePhrase || !handledUpgradeReplacement)) {
       const formattedPhrase = rawPhrase.charAt(0).toUpperCase() + rawPhrase.slice(1);
       const cleanSentence = formattedPhrase.endsWith(".") ? formattedPhrase : `${formattedPhrase}.`;
       if (updated.length >= 2 && !updated[1].toLowerCase().includes(rawPhrase.toLowerCase())) {
         updated[1] += ` ${cleanSentence}`;
       }
+      break;
     }
   }
 

@@ -11,7 +11,7 @@ import type { AtsKeyword } from "./ats_keywords";
 import { CvScoreRegression, generateScoreCheckedCv, makeCvComparison, type CvScoreCheck } from "./cv_scoring";
 import { ATS_FONT_BLOCK, createLatexBackbone, upgradeLegacyAtsBackbone, LANGUAGE_PACKS, detectLanguageDeterministically, cleanJobTitle, type SupportedLanguage } from "./resume_engine";
 import { validateATSResumeText, type ATSValidationResult } from "./resume_pdf_validation";
-import { detectPolicyBypassReasons, resumeOmissions } from "./resume_instructions";
+import { detectPolicyBypassReasons, resumeOmissions, type InstructionConflictResolution } from "./resume_instructions";
 import { extractPdfText as extractPdfTextBundled } from "./pdf_text_extractor";
 import { parseResumeDeterministically } from "./resume_parser";
 import { taxonomyStore } from "./taxonomy";
@@ -3174,8 +3174,13 @@ serve({
       try {
         server.timeout(req, 0);
         const body = await req.json();
-        const { jobId, force, deepTailor, userInstructions, bypassPolicy } = body;
+        const { jobId, force, deepTailor, userInstructions, bypassPolicy, conflictResolution, conflictPlan } = body;
         const isBypassPolicy = Boolean(bypassPolicy);
+        const resolvedConflict: InstructionConflictResolution | undefined =
+          conflictResolution === "combine" || conflictResolution === "keep_global" || conflictResolution === "use_job"
+            ? conflictResolution
+            : undefined;
+        const resolvedConflictPlan = typeof conflictPlan === "string" ? conflictPlan.trim().slice(0, 800) : "";
         const cleanInstructions = typeof userInstructions === "string" ? userInstructions.trim() : "";
         const activeProfile = body.profileId ? profilesManager.getProfile(body.profileId) : profilesManager.getActiveProfile();
         if (!activeProfile) return Response.json({ success: false, error: "Candidate profile not found." }, { status: 404 });
@@ -3256,6 +3261,22 @@ serve({
         if (!force && (analysis.gates.eligibility.verdict === "FAIL" || analysis.gates.language.verdict === "FAIL")) {
           return new Response(JSON.stringify({ success: false, error: "This role fails a mandatory eligibility or language gate.", analysis }), { status: 409, headers: { "Content-Type": "application/json" } });
         }
+        // Run conflict detection before policy-bypass checks so resolved conflict choices carry into follow-up confirmations.
+        if (isDeepTailor && globalResumeInstructions && appliedInstructions.trim() && !resolvedConflict) {
+          const conflictAnalysis = await tailorService.analyzeInstructionConflicts(globalResumeInstructions, appliedInstructions);
+          if (conflictAnalysis.conflicts.length > 0) {
+            return Response.json({
+              success: false,
+              code: "instruction_conflict",
+              title: "Combine or Choose Conflicting Instructions",
+              error: "Your global and job-specific instructions overlap or conflict. Use the AI Combined Solution to follow both together, or pick one side.",
+              plan: conflictAnalysis.plan,
+              combinedSummary: conflictAnalysis.combinedSummary || "",
+              conflicts: conflictAnalysis.conflicts,
+              atsNotice: "Your choice applies consistently to both your tailored CV and cover letter while keeping ATS formatting intact.",
+            }, { status: 409 });
+          }
+        }
         const policyReasons = isDeepTailor ? detectPolicyBypassReasons(appliedInstructions) : [];
         if (policyReasons.length && !isBypassPolicy) {
           return Response.json({
@@ -3307,7 +3328,7 @@ serve({
         })();
         if (isCvStale) {
           const draft = await generateScoreCheckedCv(comparison,
-            feedback => tailorService.generateTailoredCV(activeProfile, resumeTarget, detectedLang, isDeepTailor, appliedInstructions, feedback, isBypassPolicy),
+            feedback => tailorService.generateTailoredCV(activeProfile, resumeTarget, detectedLang, isDeepTailor, appliedInstructions, feedback, isBypassPolicy, resolvedConflict, resolvedConflictPlan),
             { ...scoreOptions, previousContent: profileContentChanged ? undefined : savedCv });
           cvContent = draft.content;
           cvScoreCheck = draft.scoreCheck;
@@ -3329,7 +3350,7 @@ serve({
           return false;
         })();
         if (isCoverStale) {
-          coverContent = await tailorService.generateTailoredCoverLetter(activeProfile, { company, role, location, keySkills, fullJd }, detectedLang, isDeepTailor, appliedInstructions, isBypassPolicy, cvContent);
+          coverContent = await tailorService.generateTailoredCoverLetter(activeProfile, { company, role, location, keySkills, fullJd }, detectedLang, isDeepTailor, appliedInstructions, isBypassPolicy, cvContent, resolvedConflict, resolvedConflictPlan);
           writes.push([coverFullPath, coverContent]);
         } else {
           coverContent = readFileSync(coverFullPath, "utf-8");
@@ -3361,7 +3382,7 @@ serve({
 
           if (isCvEnStale) {
             const draft = await generateScoreCheckedCv(englishComparison,
-              feedback => tailorService.generateTailoredCV(activeProfile, resumeTarget, "en", isDeepTailor, appliedInstructions, feedback, isBypassPolicy),
+              feedback => tailorService.generateTailoredCV(activeProfile, resumeTarget, "en", isDeepTailor, appliedInstructions, feedback, isBypassPolicy, resolvedConflict, resolvedConflictPlan),
               { ...scoreOptions, previousContent: profileContentChanged ? undefined : savedEnglishCv });
             cvEnglishContent = draft.content;
             writes.push([cvEnFull, cvEnglishContent]);
@@ -3378,7 +3399,7 @@ serve({
           })();
 
           if (isCoverEnStale) {
-            coverEnglishContent = await tailorService.generateTailoredCoverLetter(activeProfile, { company, role, location, keySkills, fullJd }, "en", isDeepTailor, appliedInstructions, isBypassPolicy, cvEnglishContent);
+            coverEnglishContent = await tailorService.generateTailoredCoverLetter(activeProfile, { company, role, location, keySkills, fullJd }, "en", isDeepTailor, appliedInstructions, isBypassPolicy, cvEnglishContent, resolvedConflict, resolvedConflictPlan);
             writes.push([coverEnFull, coverEnglishContent]);
           } else {
             coverEnglishContent = readFileSync(coverEnFull, "utf-8");

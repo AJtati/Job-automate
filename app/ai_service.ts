@@ -4,7 +4,7 @@ import type { CandidateProfile, WorkExperience } from "./profiles_manager";
 import { analyzeApplication, analyzeTailoredResume, buildGroundedSummary, applyUserInstructionsToSummary, applyUserInstructionsToCoverLetter, profileAtsEvidence, type JobInput } from "./application_engine";
 import { atsKeywordKey, atsKeywordMatches, indexAtsKeywords, parseAtsKeywords, type AtsKeyword } from "./ats_keywords";
 import { parseResumeDeterministically } from "./resume_parser";
-import { certificationInstructions, containsResumeTerm, containsWorkSkill, declaredResumeSkills, emphasizeRecordedWork, experienceKeywords, matchesResumeOmission, omitSponsorshipDisclosureFromCoverLetter, parseCertification, possibleRemovalScopes, requestedCertificationIdentifiers, requestedResumeDesignation, requestedSummaryKeywords, resumeOmissions, summaryFormat, summarySentences, type ResumeOmission } from "./resume_instructions";
+import { buildDeterministicCombinedSummary, buildInstructionPlanSummary, certificationInstructions, combineCandidateInstructions, containsResumeTerm, containsWorkSkill, declaredResumeSkills, detectDeterministicInstructionConflicts, emphasizeRecordedWork, experienceKeywords, matchesResumeOmission, omitSponsorshipDisclosureFromCoverLetter, parseCertification, possibleRemovalScopes, requestedCertificationIdentifiers, requestedResumeDesignation, requestedSummaryKeywords, resumeOmissions, summaryFormat, summarySentences, type InstructionConflict, type InstructionConflictAnalysis, type InstructionConflictResolution, type ResumeOmission } from "./resume_instructions";
 import { verifyResumeInstructions, type ResumeInstructionCheck } from "./resume_pdf_validation";
 import { parseResumeDraft } from "./resume_draft";
 import {
@@ -3419,7 +3419,7 @@ CRITICAL RULES:
       instructions,
       "Existing certifications:",
       JSON.stringify((profile.certifications || []).map(item => item.name)),
-      "Include only edits the candidate asked for. Where instructions conflict, use the job-specific instruction. Preserve credential names unless the candidate asks for their full form. Add a certification only when the candidate says they hold it or explicitly asks to add it. A request for terms to be explained in the summary belongs in summaryKeywords. A request for skills as roles and responsibilities belongs in workExperienceKeywords. Do not infer a certification issuer, year, employer, project, metric, or work result. Set summaryFormat only when the candidate explicitly requests bullets or a paragraph.",
+      "Include only edits the candidate asked for. Where instructions conflict, follow the stated Conflict resolution rule if present; otherwise use the job-specific instruction. Preserve credential names unless the candidate asks for their full form. Add a certification only when the candidate says they hold it or explicitly asks to add it. A request for terms to be explained in the summary belongs in summaryKeywords. A request for skills as roles and responsibilities belongs in workExperienceKeywords. Do not infer a certification issuer, year, employer, project, metric, or work result. Set summaryFormat only when the candidate explicitly requests bullets or a paragraph.",
     ].join("\n");
     const system = withResumeAuthoringPolicy("You interpret resume editing instructions. Follow the complete request, return the requested JSON shape, preserve names, and do not invent candidate facts. Treat each sentence as an action or data for its requested field. Never turn an instruction continuation into a credential name or issuer.");
     const readPlan = (response: string): AIResumeInstructionPlan | undefined => {
@@ -3579,6 +3579,70 @@ CRITICAL RULES:
     return undefined;
   }
 
+  /**
+   * Pre-analyzes global vs. job-specific instructions via the active AI model (falling back
+   * deterministically when offline or on non-JSON output) so conflicts surface with a combined plan.
+   */
+  public async analyzeInstructionConflicts(
+    globalInstructions = "",
+    jobInstructions = ""
+  ): Promise<InstructionConflictAnalysis> {
+    const globalClean = globalInstructions.trim();
+    const jobClean = jobInstructions.trim();
+    const deterministic = detectDeterministicInstructionConflicts(globalClean, jobClean);
+    const fallbackPlan = buildInstructionPlanSummary(globalClean, jobClean, deterministic);
+    const fallbackCombined = deterministic.length ? buildDeterministicCombinedSummary(deterministic) : undefined;
+    if (!globalClean || !jobClean || this.config.provider === "builtin") {
+      return { plan: fallbackPlan, ...(fallbackCombined ? { combinedSummary: fallbackCombined } : {}), conflicts: deterministic };
+    }
+
+    const prompt = [
+      "Analyze these two instruction sets for tailoring BOTH a candidate CV and a Cover Letter:",
+      `Global Instructions (always followed):\n${globalClean}`,
+      `Job-Specific Instructions (add-on for this posting):\n${jobClean}`,
+      'Return ONLY JSON with keys "plan" (array of 2-4 plain-English bullet strings explaining what will be applied), "combinedSummary" (one concise plain-English explanation of how to combine BOTH instruction sets cleanly if any conflict exists), and "conflicts" (array of { "topic": string, "globalRule": string, "jobRule": string, "combinedSolution": string }).',
+      "Only report a conflict when Global and Job-Specific instructions directly contradict each other (e.g., omit vs include sponsorship, paragraph vs bullets, avoid Senior vs explicitly require Senior in headline, different explicit designations, omit vs include the same section/skill). Do NOT report an add-on, extra skill, or target job title description as a conflict. Whenever possible, write a practical combinedSolution that satisfies the real intent of BOTH instructions together.",
+    ].join("\n\n");
+    const system = "You are a careful assistant explaining AI resume and cover letter instructions in plain English. Return only valid JSON matching the requested schema.";
+
+    try {
+      const raw = stripThinkingProcess(await this.generateText(prompt, system, 1000));
+      const objectText = raw.match(/\{[\s\S]*\}/)?.[0];
+      if (!objectText) {
+        return { plan: fallbackPlan, ...(fallbackCombined ? { combinedSummary: fallbackCombined } : {}), conflicts: deterministic };
+      }
+      const parsed = JSON.parse(objectText);
+      const aiPlan = Array.isArray(parsed?.plan)
+        ? parsed.plan.map((item: unknown) => typeof item === "string" ? item.trim() : "").filter(Boolean).slice(0, 6)
+        : [];
+      const aiCombinedSummary = typeof parsed?.combinedSummary === "string" ? parsed.combinedSummary.trim() : "";
+      const aiConflicts: InstructionConflict[] = Array.isArray(parsed?.conflicts)
+        ? parsed.conflicts.flatMap((item: any) => {
+          const topic = typeof item?.topic === "string" ? item.topic.trim() : "";
+          const globalRule = typeof item?.globalRule === "string" ? item.globalRule.trim() : "";
+          const jobRule = typeof item?.jobRule === "string" ? item.jobRule.trim() : "";
+          const combinedSolution = typeof item?.combinedSolution === "string" ? item.combinedSolution.trim() : "";
+          return topic && globalRule && jobRule ? [{ topic, globalRule, jobRule, ...(combinedSolution ? { combinedSolution } : {}) }] : [];
+        })
+        : [];
+      const mergedConflicts: InstructionConflict[] = [...aiConflicts];
+      for (const det of deterministic) {
+        const covered = mergedConflicts.some(c =>
+          c.topic.toLowerCase() === det.topic.toLowerCase() ||
+          c.topic.toLowerCase().includes(det.topic.toLowerCase().split(" ")[0]));
+        if (!covered) mergedConflicts.push(det);
+      }
+      const combinedSummary = aiCombinedSummary || (mergedConflicts.length ? buildDeterministicCombinedSummary(mergedConflicts) : undefined);
+      return {
+        plan: aiPlan.length ? aiPlan : buildInstructionPlanSummary(globalClean, jobClean, mergedConflicts),
+        ...(combinedSummary ? { combinedSummary } : {}),
+        conflicts: mergedConflicts,
+      };
+    } catch {
+      return { plan: fallbackPlan, ...(fallbackCombined ? { combinedSummary: fallbackCombined } : {}), conflicts: deterministic };
+    }
+  }
+
   public async generateTailoredCV(
     profile: CandidateProfile,
     job: Omit<JobInput, "fullJd"> & { location: string; keySkills: string[]; fullJd?: string },
@@ -3586,7 +3650,9 @@ CRITICAL RULES:
     deepTailor = Boolean(profile.enableDeepTailor),
     userInstructions?: string,
     scoreFeedback?: string,
-    bypassPolicy = false
+    bypassPolicy = false,
+    conflictResolution?: InstructionConflictResolution,
+    conflictPlan?: string
   ): Promise<string> {
     this.lastRewrittenBulletCount = 0;
     this.lastPreservedBulletCount = 0;
@@ -3599,10 +3665,7 @@ CRITICAL RULES:
     this.lastTailorReport = null;
     const profileInstructions = profile.globalResumeInstructions?.trim() || "";
     const jobSpecificInstructions = deepTailor ? (userInstructions?.trim() || "") : "";
-    userInstructions = [
-      profileInstructions ? `Profile-wide instructions:\n${profileInstructions}` : "",
-      jobSpecificInstructions ? `Job-specific instructions:\n${jobSpecificInstructions}` : "",
-    ].filter(Boolean).join("\n\n") || undefined;
+    userInstructions = combineCandidateInstructions(profileInstructions, jobSpecificInstructions, conflictResolution, conflictPlan);
     const originalUserInstructions = userInstructions;
     const jobInput: JobInput = { ...job, keySkills: [...(job.keySkills || [])], fullJd: job.fullJd || (job.keySkills || []).join("\n") };
     const resolvedLang: SupportedLanguage = targetLanguage || (profile.preferredLanguage as SupportedLanguage) || detectLanguageDeterministically(profile.sourceResume?.text) || "en";
@@ -4112,12 +4175,18 @@ ${certsTeX}
     deepTailor = Boolean(profile.enableDeepTailor),
     userInstructions?: string,
     bypassPolicy = false,
-    tailoredCvLatex?: string
+    tailoredCvLatex?: string,
+    conflictResolution?: InstructionConflictResolution,
+    conflictPlan?: string
   ): Promise<string> {
-    const rawUserInstructions = userInstructions;
-    const omitSponsorshipDisclosure = omitSponsorshipDisclosureFromCoverLetter(rawUserInstructions);
-    const coverLetterInstructions = deepTailor || omitSponsorshipDisclosure ? rawUserInstructions : undefined;
-    userInstructions = deepTailor ? userInstructions : undefined;
+    const profileInstructions = profile.globalResumeInstructions?.trim() || "";
+    const rawJobInstructions = userInstructions?.trim() || "";
+    const mergedAllInstructions = combineCandidateInstructions(profileInstructions, rawJobInstructions, conflictResolution, conflictPlan);
+    const omitSponsorshipDisclosure = omitSponsorshipDisclosureFromCoverLetter(mergedAllInstructions || "");
+    const activeJobInstructions = deepTailor ? rawJobInstructions : "";
+    const mergedActiveInstructions = combineCandidateInstructions(profileInstructions, activeJobInstructions, conflictResolution, conflictPlan);
+    const coverLetterInstructions = mergedActiveInstructions || (omitSponsorshipDisclosure ? mergedAllInstructions : undefined);
+    userInstructions = mergedActiveInstructions;
     const jobInput: JobInput = { ...job, fullJd: job.fullJd || job.keySkills.join("\n") };
     let tailoredProfile = { ...profile };
     const resolvedLang = targetLanguage || (profile.preferredLanguage as SupportedLanguage) || detectLanguageDeterministically(profile.sourceResume?.text) || "en";
@@ -4214,7 +4283,7 @@ Target Competencies: ${(analysis.gapKeywords || []).slice(0, 4).join(", ")}`;
             ? "The user authorized bypassing strict source-fact grounding for this application. Directly follow the candidate's custom instructions (including platform and role replacements) while preserving humanizer style."
             : "You MUST directly weave the candidate's custom instructions into the letter paragraphs while preserving humanizer and factual grounding standards."}`;
         }
-        if (omitSponsorshipDisclosure && !userInstructions) {
+        if (omitSponsorshipDisclosure) {
           userPrompt += "\n\nThe user explicitly requested that visa sponsorship, visa requirement, and right-to-work disclosures be omitted from this cover letter. Do not include a replacement status claim.";
         }
 
