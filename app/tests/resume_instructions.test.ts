@@ -10,7 +10,7 @@ import { extractPdfText } from "../pdf_text_extractor";
 import type { CandidateProfile } from "../profiles_manager";
 import { renderTailoredResume } from "../resume_engine";
 import { parseResumeDraft } from "../resume_draft";
-import { certificationInstructions, containsResumeTerm, declaredResumeSkills, detectPolicyBypassReasons, experienceKeywords, requestedCertificationIdentifiers, requestedResumeDesignation, requestedSummaryKeywords, resumeOmissions } from "../resume_instructions";
+import { certificationInstructions, containsResumeTerm, declaredResumeSkills, detectDeterministicInstructionConflicts, detectPolicyBypassReasons, experienceKeywords, requestedCertificationIdentifiers, requestedResumeDesignation, requestedSummaryKeywords, resumeOmissions } from "../resume_instructions";
 import { parseResumeDeterministically } from "../resume_parser";
 import { validateATSResumeText, verifyResumeInstructions } from "../resume_pdf_validation";
 
@@ -1359,4 +1359,231 @@ describe("policy bypass detection and resilient draft parsing", () => {
     );
     expect(aligned.experience[0].bullets).toContain("Automated Azure Firewall rules and routed traffic through Azure Virtual Networks.");
   });
+});
+
+describe("global instructions for cover letter, negative clauses, and conflict resolution", () => {
+  test("ignores negative 'dont' and comma-separated summary omissions in requestedSummaryKeywords", () => {
+    const globalText = "Match the Designation related to job designation but however dont ever mention for any role as a senior, also never mention my location and education details in summary, only highlight overall experiences and tech stack what recruiters are looking based on JD, always deep match key words to improve ats score and also write relevant experience in company to make it look real. In cover letter dont mention that I need a sponsorship";
+    expect(requestedSummaryKeywords(globalText)).toEqual([]);
+  });
+
+  test("generateTailoredCoverLetter follows global instructions and layers job-specific instructions on top", async () => {
+    const sponsorshipCandidate: CandidateProfile = {
+      ...profile,
+      visaSponsorshipRequired: true,
+      globalResumeInstructions: "In cover letter dont mention that I need a sponsorship",
+    };
+
+    const builtinService = new AIService({ provider: "builtin" });
+    const builtinLetter = await builtinService.generateTailoredCoverLetter(
+      sponsorshipCandidate,
+      job,
+      "en",
+      false
+    );
+    expect(builtinLetter.toLowerCase()).not.toContain("sponsorship");
+    expect(builtinLetter.toLowerCase()).not.toContain("visa");
+
+    let capturedPrompt = "";
+    const aiService = new AIService({ provider: "openai", openaiModel: "fixture" });
+    aiService.generateText = async (prompt: string) => {
+      capturedPrompt = prompt;
+      return [
+        `I am writing to apply for the ${job.role} position at ${job.company}.`,
+        "I operated production AWS WAF and Kubernetes infrastructure across deployment pipelines.",
+        "I maintain clear operational documentation and work closely with engineering teams to resolve bottlenecks early.",
+        "I welcome the opportunity to discuss how my background fits your team. Thank you for your time.",
+      ].join("\n\n");
+    };
+
+    const aiLetter = await aiService.generateTailoredCoverLetter(
+      sponsorshipCandidate,
+      job,
+      "en",
+      true,
+      "Highlight my hands-on ownership of CI/CD reliability."
+    );
+    expect(capturedPrompt).toContain("Profile-wide instructions:");
+    expect(capturedPrompt).toContain("In cover letter dont mention that I need a sponsorship");
+    expect(capturedPrompt).toContain("Job-specific instructions:");
+    expect(capturedPrompt).toContain("Highlight my hands-on ownership of CI/CD reliability.");
+    expect(aiLetter.toLowerCase()).not.toContain("sponsorship");
+  });
+
+  test("analyzeInstructionConflicts detects direct conflicts, ignores add-ons, and falls back deterministically", async () => {
+    const mockAi = new AIService({ provider: "openai", openaiModel: "fixture" });
+    mockAi.generateText = async () => "Non-JSON plain prose response";
+
+    const noConflict = await mockAi.analyzeInstructionConflicts(
+      "Use British English. Keep summary as a paragraph.",
+      "Highlight Kubernetes ownership and Terraform."
+    );
+    expect(noConflict.conflicts).toEqual([]);
+    expect(noConflict.plan.length).toBeGreaterThanOrEqual(2);
+
+    const noFalseConflict = await mockAi.analyzeInstructionConflicts(
+      "Dont ever mention for any role as a senior, also never mention my location and education details in summary. In cover letter dont mention that I need a sponsorship.",
+      "Tailor for this Senior Platform Engineer role and emphasize Terraform and Kubernetes."
+    );
+    expect(noFalseConflict.conflicts).toEqual([]);
+
+    const conflicting = await mockAi.analyzeInstructionConflicts(
+      "Write the Summary as a paragraph. Dont ever mention for any role as a senior. In cover letter dont mention that I need a sponsorship.",
+      "Format the summary as bullet points. Use Senior Platform Engineer as my designation. Include visa sponsorship disclosure in the cover letter."
+    );
+    expect(conflicting.conflicts.map(c => c.topic)).toEqual(
+      expect.arrayContaining(["Cover Letter Sponsorship", "Summary Format", "Seniority & Job Title"])
+    );
+    expect(conflicting.combinedSummary).toBeTruthy();
+    expect(conflicting.conflicts.every(c => Boolean(c.combinedSolution))).toBe(true);
+
+    mockAi.generateText = async () => JSON.stringify({
+      plan: ["Keep your global no-Senior rule.", "Highlight architecture ownership for the role."],
+      combinedSummary: "Use Platform Engineer as the headline while showcasing senior ownership in your bullets.",
+      conflicts: [{
+        topic: "Role Framing",
+        globalRule: "Never mention Senior in the title.",
+        jobRule: "Target Senior Platform Engineer level.",
+        combinedSolution: "Keep the headline as Platform Engineer and reflect senior impact inside bullets.",
+      }],
+    });
+    const aiCombined = await mockAi.analyzeInstructionConflicts(
+      "Never mention Senior.",
+      "Target Senior Platform Engineer."
+    );
+    expect(aiCombined.combinedSummary).toContain("Platform Engineer");
+    expect(aiCombined.conflicts[0].combinedSolution).toContain("senior impact");
+  });
+
+  test("POST /api/tailor flags conflicts with 409 and respects keep_global vs use_job across CV and Cover Letter", async () => {
+    const root = mkdtempSync(join(tmpdir(), "conflict-tailor-test-"));
+    let server: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      mkdirSync(join(root, "data"));
+      mkdirSync(join(root, "job_scraper"));
+      const globalCandidate: CandidateProfile = {
+        ...profile,
+        visaSponsorshipRequired: true,
+        globalResumeInstructions: "Write the Summary as a paragraph. In cover letter dont mention that I need a sponsorship.",
+      };
+      writeFileSync(join(root, "data/profiles.json"), JSON.stringify({
+        activeProfileId: globalCandidate.id,
+        profiles: [globalCandidate],
+      }));
+      writeFileSync(join(root, "data/ai_config.json"), JSON.stringify({ provider: "builtin" }));
+      writeFileSync(join(root, "job_scraper/seen_jobs.json"), JSON.stringify({
+        seen: {
+          conflict_job: {
+            company: job.company,
+            title: job.role,
+            location: job.location,
+            summary: job.fullJd,
+            full_jd: job.fullJd,
+            url: "https://example.com/vacancies/conflict-job",
+            key_skills: job.keySkills,
+            status: "new",
+          },
+        },
+      }));
+
+      const listener = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+      const port = listener.port;
+      await listener.stop();
+      server = Bun.spawn([process.execPath, "run", join(import.meta.dir, "../server.ts")], {
+        env: { ...process.env, PORT: String(port), AI_JOB_SEARCH_ROOT: root, AI_JOB_SEARCH_APP_ROOT: root },
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      const origin = `http://127.0.0.1:${port}`;
+      for (let attempt = 0; attempt < 100; attempt++) {
+        try {
+          if ((await fetch(origin + "/api/health")).ok) break;
+        } catch {}
+        await Bun.sleep(30);
+      }
+
+      const conflictingInstructions = "Format the summary as bullet points. Mention my visa sponsorship in the cover letter. Include Kubernetes in summary.";
+      const conflictRes = await fetch(origin + "/api/tailor", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jobId: "conflict_job",
+          profileId: globalCandidate.id,
+          force: true,
+          deepTailor: true,
+          userInstructions: conflictingInstructions,
+        }),
+      });
+      expect(conflictRes.status).toBe(409);
+      const conflictBody = await conflictRes.json();
+      expect(conflictBody.code).toBe("instruction_conflict");
+      expect(conflictBody.plan.length).toBeGreaterThanOrEqual(2);
+      expect(conflictBody.combinedSummary).toBeTruthy();
+      expect(conflictBody.conflicts.map((c: any) => c.topic)).toEqual(
+        expect.arrayContaining(["Cover Letter Sponsorship", "Summary Format"])
+      );
+      expect(conflictBody.conflicts[0].combinedSolution).toBeTruthy();
+
+      const combinedRes = await fetch(origin + "/api/tailor", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jobId: "conflict_job",
+          profileId: globalCandidate.id,
+          force: true,
+          deepTailor: true,
+          userInstructions: conflictingInstructions,
+          conflictResolution: "combine",
+          conflictPlan: conflictBody.combinedSummary,
+        }),
+      });
+      expect(combinedRes.status).toBe(200);
+      const combinedData = await combinedRes.json();
+      expect(combinedData.success).toBe(true);
+      expect(section(combinedData.cvContent, "Summary")).not.toContain("\\resumeItem{");
+      expect(combinedData.coverContent.toLowerCase()).not.toContain("sponsorship");
+
+      const keepGlobalRes = await fetch(origin + "/api/tailor", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jobId: "conflict_job",
+          profileId: globalCandidate.id,
+          force: true,
+          deepTailor: true,
+          userInstructions: conflictingInstructions,
+          conflictResolution: "keep_global",
+        }),
+      });
+      expect(keepGlobalRes.status).toBe(200);
+      const keepGlobalData = await keepGlobalRes.json();
+      expect(keepGlobalData.success).toBe(true);
+      expect(section(keepGlobalData.cvContent, "Summary")).not.toContain("\\resumeItem{");
+      expect(keepGlobalData.coverContent.toLowerCase()).not.toContain("sponsorship");
+
+      const useJobRes = await fetch(origin + "/api/tailor", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jobId: "conflict_job",
+          profileId: globalCandidate.id,
+          force: true,
+          deepTailor: true,
+          userInstructions: conflictingInstructions,
+          conflictResolution: "use_job",
+        }),
+      });
+      expect(useJobRes.status).toBe(200);
+      const useJobData = await useJobRes.json();
+      expect(useJobData.success).toBe(true);
+      expect(section(useJobData.cvContent, "Summary")).toContain("\\resumeItem{");
+      expect(useJobData.coverContent.toLowerCase()).toContain("sponsorship");
+    } finally {
+      if (server) {
+        server.kill();
+        await server.exited;
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

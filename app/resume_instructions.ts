@@ -16,12 +16,18 @@ export function containsSponsorshipDisclosure(text = ""): boolean {
 }
 
 export function omitSponsorshipDisclosureFromCoverLetter(instructions = ""): boolean {
-  return instructions.split(/[\r\n;.!?]+/).some(clause => {
-    const asksToOmit = /\b(?:remove|delete|omit|drop|hide|exclude|leave\s+out|take\s+out|don't\s+(?:mention|include|say)|do\s+not\s+(?:mention|include|say)|without|no)\b/i.test(clause);
+  let omit = false;
+  for (const clause of instructions.split(/[\r\n;.!?]+/)) {
     const refersToStatus = containsSponsorshipDisclosure(clause);
     const refersToLetter = /\b(?:cover(?:ing)?\s+letter|application\s+letter)\b/i.test(clause);
-    return asksToOmit && refersToStatus && refersToLetter;
-  });
+    if (!refersToStatus || !refersToLetter) continue;
+    // Check negation first so combined phrasing like "keep location clear while omitting sponsorship" still omits sponsorship.
+    const asksToOmit = /\b(?:remove|removing|delete|deleting|omit|omitting|drop|dropping|hide|hiding|exclude|excluding|avoid|avoiding|leave\s+out|take\s+out|never\s+(?:mention|include|say)|don['’]?t\s+(?:mention|include|say)|do\s+not\s+(?:mention|include|say)|without|no)\b/i.test(clause);
+    const asksToInclude = /\b(?:include|mention|add|state|disclose)\b/i.test(clause);
+    if (asksToOmit) omit = true;
+    else if (asksToInclude) omit = false;
+  }
+  return omit;
 }
 
 const RESUME_EDIT_SCOPE = {
@@ -33,7 +39,7 @@ const RESUME_EDIT_SCOPE = {
 };
 
 export function possibleRemovalScopes(clause: string): ResumeOmission["section"][] {
-  if (!/\b(?:remove|omit|drop|hide|exclude|get rid of|leave out|don['’]t (?:include|mention|list|show)|shouldn['’]t (?:appear|include)|must not (?:appear|include))\b/i.test(clause)) return [];
+  if (!/\b(?:remove|omit|drop|hide|exclude|get rid of|leave out|don['’]?t (?:include|mention|list|show)|shouldn['’]?t (?:appear|include)|must not (?:appear|include))\b/i.test(clause)) return [];
   return (Object.keys(RESUME_EDIT_SCOPE) as ResumeOmission["section"][]).filter(section => RESUME_EDIT_SCOPE[section].test(clause));
 }
 
@@ -64,7 +70,7 @@ export function resumeOmissions(instructions = ""): ResumeOmission[] {
     .replace(/^(?:(?:any|all|the|my)\s+)*(?:mentions? of\s+|references? to\s+)?/i, "")
     .replace(/^["'“‘]|["'”’]$/g, "").trim();
   for (const clause of instructions.split(/[,;]\s*(?=(?:please\s+)?(?:remove|delete|omit|drop|hide|exclude|take out|take|get rid of|leave out)\b)|[\n;]|[.!?](?=\s|$)|\s+and\s+(?=(?:remove|delete|omit|hide|exclude)\b)/i)) {
-    const match = clause.trim().match(/^(?:(?:please|also|then)\s+)*(remove|delete|omit|drop|hide|exclude|take out|take|get rid of|leave out|(?:never|do not|don['’]t) (?:include|mention|list|show)|keep|retain|restore|include)\s+(.+)$/i);
+    const match = clause.trim().match(/^(?:(?:please|also|then)\s+)*(remove|delete|omit|drop|hide|exclude|take out|take|get rid of|leave out|(?:never|do not|don['’]?t) (?:include|mention|list|show)|keep|retain|restore|include)\s+(.+)$/i);
     if (!match) continue;
     const target = match[2].trim();
     const scope = target.match(scoped);
@@ -174,7 +180,7 @@ function asksForFullCredentialNames(instructions: string): boolean {
 export function requestedResumeDesignation(instructions = ""): string | undefined {
   for (const clause of instructions.split(/[;\r\n]|[.!?](?=\s|$)/).reverse()) {
     if (!/\b(?:designation|job title|headline)\b/i.test(clause)) continue;
-    if (/\b(?:do not|don['’]t|never|avoid)\s+(?:use|set|change|make)\b/i.test(clause)) continue;
+    if (/\b(?:do not|don['’]?t|never|avoid)\s+(?:use|set|change|make)\b/i.test(clause)) continue;
     const match = clause.match(/\b(?:designation|job title|headline)\b[^\n.;!?]{0,120}?\b(?:just|should be|must be|set (?:it )?to|change (?:it )?to|use|make (?:it )?)\s+(?:(?:a|an|the)\s+)?([\p{L}\d][\p{L}\d .+/#&-]{1,55})/iu)
       || clause.match(/\b(?:use|set|change)\s+([\p{L}\d][\p{L}\d .+/#&-]{1,55}?)\s+(?:as|for)\s+(?:(?:my|the)\s+)?(?:designation|job title|headline)\b/iu)
       || clause.match(/\b(?:designation|job title|headline)\s*[:=]\s*([\p{L}\d][\p{L}\d .+/#&-]{1,55})/iu);
@@ -198,11 +204,11 @@ export function requestedSummaryKeywords(instructions = ""): string[] {
     }
   };
 
-  for (const clause of clean.split(/[\r\n;.!?]+/)) {
+  for (const clause of clean.split(/,\s*(?=(?:(?:also|and|then|however|but)\s+)*(?:never|do\s+not|don['’]?t|avoid|omit|remove|only)\b)|[\r\n;.!?]+/)) {
     const match = clause.match(/\b(?:explain|include|mention|cover|highlight|describe)\s+(.+?)\s+(?:in|within|for)\s+(?:the\s+|my\s+)?(?:summary|profile)\b/i);
     if (!match) continue;
     const action = clause.search(/\b(?:explain|include|mention|cover|highlight|describe)\b/i);
-    if (/\b(?:do not|don't|never|avoid|omit|remove|without|no)\b/i.test(clause.slice(0, action))) continue;
+    if (/\b(?:do\s+not|don['’]?t|never|avoid|omit|remove|without|no)\b/i.test(clause.slice(0, action))) continue;
     addList(match[1]);
   }
   const inlineList = clean.match(/\b(?:explain|include|mention|cover|highlight|describe)\s+(?:(?:each|all)(?:\s+of\s+(?:(?:the\s+)?(?:following|these|those|them)))?|these|those|the above|the listed|them)(?:\s+(?:skills|terms|keywords))?\s+(?:in|within|for)\s+(?:the\s+|my\s+)?(?:summary|profile)\s*:\s*([^\r\n]+)/i);
@@ -447,4 +453,260 @@ export function detectPolicyBypassReasons(instructions = ""): string[] {
     }
   }
   return reasons;
+}
+
+export type InstructionConflictResolution = "combine" | "keep_global" | "use_job";
+
+export interface InstructionConflict {
+  topic: string;
+  globalRule: string;
+  jobRule: string;
+  combinedSolution?: string;
+}
+
+export interface InstructionConflictAnalysis {
+  plan: string[];
+  combinedSummary?: string;
+  conflicts: InstructionConflict[];
+}
+
+/**
+ * Merges profile-wide (global) and job-specific instructions into a single directive block.
+ * Supports keeping global priority, keeping job priority, or following an AI-combined plan
+ * that satisfies both rules together.
+ */
+export function combineCandidateInstructions(
+  globalInstructions = "",
+  jobInstructions = "",
+  conflictResolution?: InstructionConflictResolution,
+  combinedDirective = ""
+): string | undefined {
+  const globalClean = globalInstructions.trim();
+  const jobClean = jobInstructions.trim();
+  if (!globalClean && !jobClean) return undefined;
+  if (!globalClean) return `Job-specific instructions:\n${jobClean}`;
+  if (!jobClean) return `Profile-wide instructions:\n${globalClean}`;
+
+  if (conflictResolution === "keep_global") {
+    return [
+      `Job-specific instructions:\n${jobClean}`,
+      `Profile-wide instructions:\n${globalClean}`,
+      "Conflict resolution: Keep Profile-wide instructions whenever they conflict with Job-specific instructions, while applying non-conflicting Job-specific additions.",
+    ].join("\n\n");
+  }
+
+  if (conflictResolution === "combine") {
+    const agreedPlan = combinedDirective.trim();
+    return [
+      `Job-specific instructions:\n${jobClean}`,
+      `Profile-wide instructions:\n${globalClean}`,
+      `Conflict resolution (Combined Solution — honor BOTH): Satisfy both Profile-wide boundaries and Job-specific goals together.${agreedPlan ? ` Combined plan: ${agreedPlan}` : ""}`,
+    ].join("\n\n");
+  }
+
+  const base = `Profile-wide instructions:\n${globalClean}\n\nJob-specific instructions:\n${jobClean}`;
+  if (conflictResolution === "use_job") {
+    return `${base}\n\nConflict resolution: Use Job-specific instructions whenever they conflict with Profile-wide instructions, while keeping all other Profile-wide instructions.`;
+  }
+  return base;
+}
+
+function coverLetterSponsorshipPreference(instructions = ""): "omit" | "include" | undefined {
+  let pref: "omit" | "include" | undefined;
+  for (const clause of instructions.split(/[\r\n;.!?]+/)) {
+    if (!containsSponsorshipDisclosure(clause)) continue;
+    if (!/\b(?:cover(?:ing)?\s+letter|application\s+letter)\b/i.test(clause)) continue;
+    const asksToOmit = /\b(?:remove|removing|delete|deleting|omit|omitting|drop|dropping|hide|hiding|exclude|excluding|avoid|avoiding|leave\s+out|take\s+out|never\s+(?:mention|include|say)|don['’]?t\s+(?:mention|include|say)|do\s+not\s+(?:mention|include|say)|without|no)\b/i.test(clause);
+    const asksToInclude = /\b(?:include|mention|add|state|disclose)\b/i.test(clause);
+    if (asksToOmit) pref = "omit";
+    else if (asksToInclude) pref = "include";
+  }
+  return pref;
+}
+
+function seniorTitlePreference(instructions = ""): "avoid" | "require" | undefined {
+  let pref: "avoid" | "require" | undefined;
+  if (/\bsenior\b/i.test(requestedResumeDesignation(instructions) || "")) {
+    pref = "require";
+  }
+  for (const clause of instructions.split(/[;\r\n]|,\s*(?=(?:(?:also|and|then|however|but)\s+)*(?:never|do\s+not|don['’]?t|avoid|use|set|make|mention|include)\b)|[.!?](?=\s|$)/)) {
+    if (!/\bsenior\b/i.test(clause)) continue;
+    const isNegative = /\b(?:never|do\s+not|don['’]?t|avoid|without|no|omit|remove|drop|exclude)\b/i.test(clause);
+    if (isNegative) {
+      pref = "avoid";
+    } else if (/\b(?:use|set|make|change|keep|write|include|mention)\b[^.\r\n;]{0,35}\bsenior\b[^.\r\n;]{0,35}\b(?:designation|job\s+title|headline|title)\b|\b(?:designation|job\s+title|headline)\b[^.\r\n;]{0,35}\bsenior\b/i.test(clause)) {
+      pref = "require";
+    }
+  }
+  return pref;
+}
+
+function summaryDetailPreference(instructions = "", detail: "location" | "education"): "omit" | "include" | undefined {
+  const detailRe = new RegExp(`\\b${detail}\\b`, "i");
+  let pref: "omit" | "include" | undefined;
+  for (const clause of instructions.split(/[;\r\n]|,\s*(?=(?:(?:also|and|then|however|but)\s+)*(?:never|do\s+not|don['’]?t|avoid|omit|remove|only|include|mention|add|highlight|show)\b)|[.!?](?=\s|$)/)) {
+    if (!detailRe.test(clause) || !/\b(?:summary|profile)\b/i.test(clause)) continue;
+    const asksToOmit = /\b(?:never|do\s+not|don['’]?t|avoid|omit|remove|hide|exclude|without|no)\b/i.test(clause);
+    const asksToInclude = /\b(?:include|mention|add|highlight|show|keep|explain|describe)\b/i.test(clause);
+    if (asksToOmit) pref = "omit";
+    else if (asksToInclude) pref = "include";
+  }
+  return pref;
+}
+
+function extractExplicitAddTerms(instructions = ""): string[] {
+  return [...new Set([
+    ...requestedSummaryKeywords(instructions),
+    ...experienceKeywords(instructions),
+    ...declaredResumeSkills(instructions),
+  ].map(term => term.trim()).filter(Boolean))];
+}
+
+/**
+ * Finds deterministic contradictions between global profile instructions and job-specific
+ * instructions across CV and Cover Letter generation. Returns empty when job instructions
+ * cleanly add on to global rules without contradicting them.
+ */
+export function detectDeterministicInstructionConflicts(
+  globalInstructions = "",
+  jobInstructions = ""
+): InstructionConflict[] {
+  const globalClean = globalInstructions.trim();
+  const jobClean = jobInstructions.trim();
+  if (!globalClean || !jobClean) return [];
+
+  const conflicts: InstructionConflict[] = [];
+
+  const globalSponsorship = coverLetterSponsorshipPreference(globalClean);
+  const jobSponsorship = coverLetterSponsorshipPreference(jobClean);
+  if (globalSponsorship && jobSponsorship && globalSponsorship !== jobSponsorship) {
+    conflicts.push({
+      topic: "Cover Letter Sponsorship",
+      globalRule: globalSponsorship === "omit"
+        ? "Do not mention visa or sponsorship requirements in the cover letter."
+        : "Include visa/sponsorship disclosure in the cover letter.",
+      jobRule: jobSponsorship === "omit"
+        ? "Do not mention visa or sponsorship requirements in the cover letter."
+        : "Include visa/sponsorship disclosure in the cover letter.",
+      combinedSolution: "Keep your UK location and immediate work readiness clear in the cover letter while omitting explicit visa sponsorship wording.",
+    });
+  }
+
+  const globalSummaryStyle = summaryFormat(globalClean);
+  const jobSummaryStyle = summaryFormat(jobClean);
+  if (globalSummaryStyle && jobSummaryStyle && globalSummaryStyle !== jobSummaryStyle) {
+    conflicts.push({
+      topic: "Summary Format",
+      globalRule: globalSummaryStyle === "bullets" ? "Format the Summary as bullet points." : "Write the Summary as a paragraph.",
+      jobRule: jobSummaryStyle === "bullets" ? "Format the Summary as bullet points." : "Write the Summary as a paragraph.",
+      combinedSolution: globalSummaryStyle === "paragraph"
+        ? "Keep the Summary as a cohesive paragraph per your global rule while weaving all job-specific keywords into it and highlighting achievements in Work Experience bullets."
+        : "Keep the Summary as scannable bullet points while covering all job-specific narrative points concisely.",
+    });
+  }
+
+  const globalDesignation = requestedResumeDesignation(globalClean);
+  const jobDesignation = requestedResumeDesignation(jobClean);
+  const globalSenior = seniorTitlePreference(globalClean);
+  const jobSenior = seniorTitlePreference(jobClean);
+  if (globalSenior && jobSenior && globalSenior !== jobSenior) {
+    conflicts.push({
+      topic: "Seniority & Job Title",
+      globalRule: globalSenior === "avoid" ? "Never use 'Senior' in the role title or framing." : "Use 'Senior' in the role title or framing.",
+      jobRule: jobSenior === "avoid" ? "Never use 'Senior' in the role title or framing." : "Use 'Senior' in the role title or framing.",
+      combinedSolution: "Match the target role domain in the CV headline without the word 'Senior', while reflecting senior-level ownership and architecture depth in your work bullets.",
+    });
+  } else if (globalDesignation && jobDesignation && globalDesignation.toLowerCase() !== jobDesignation.toLowerCase()) {
+    conflicts.push({
+      topic: "CV Designation / Headline",
+      globalRule: `Use "${globalDesignation}" as the CV designation.`,
+      jobRule: `Use "${jobDesignation}" as the CV designation.`,
+      combinedSolution: `Keep "${globalDesignation}" aligned with the target domain cleanly while emphasizing ${jobDesignation} skills across the Summary and Experience sections.`,
+    });
+  }
+
+  for (const detail of ["location", "education"] as const) {
+    const gPref = summaryDetailPreference(globalClean, detail);
+    const jPref = summaryDetailPreference(jobClean, detail);
+    if (gPref && jPref && gPref !== jPref) {
+      const label = detail === "location" ? "Location in Summary" : "Education in Summary";
+      conflicts.push({
+        topic: label,
+        globalRule: gPref === "omit" ? `Do not mention ${detail} details in the Summary.` : `Include ${detail} details in the Summary.`,
+        jobRule: jPref === "omit" ? `Do not mention ${detail} details in the Summary.` : `Include ${detail} details in the Summary.`,
+        combinedSolution: `Keep ${detail} out of the Summary narrative per your global rule while leaving it visible in the standard header or Education section.`,
+      });
+    }
+  }
+
+  const globalCerts = certificationInstructions(globalClean);
+  const jobCerts = certificationInstructions(jobClean);
+  const globalIncludesCerts = globalCerts.include || globalCerts.additions.length > 0;
+  const jobIncludesCerts = jobCerts.include || jobCerts.additions.length > 0;
+  if ((globalCerts.omit && jobIncludesCerts) || (globalIncludesCerts && jobCerts.omit)) {
+    conflicts.push({
+      topic: "Certifications Section",
+      globalRule: globalCerts.omit ? "Omit certifications from the CV." : "Include certifications in the CV.",
+      jobRule: jobCerts.omit ? "Omit certifications from the CV." : "Include certifications in the CV.",
+      combinedSolution: "Include only job-relevant credentials concisely so global focus and job requirements both stay satisfied.",
+    });
+  }
+
+  const globalOmits = resumeOmissions(globalClean).filter(edit => edit.action !== "keep");
+  const jobOmits = resumeOmissions(jobClean).filter(edit => edit.action !== "keep");
+  const globalAdds = extractExplicitAddTerms(globalClean);
+  const jobAdds = extractExplicitAddTerms(jobClean);
+
+  for (const omit of globalOmits) {
+    const matchedAdd = jobAdds.find(term => matchesResumeOmission(term, omit.term));
+    const matchedKeep = jobClean.split(/[\r\n;.!?]+/).some(c =>
+      /\b(?:keep|retain|restore|include|add)\b/i.test(c) && containsResumeTerm(c, omit.term));
+    if (matchedAdd || matchedKeep) {
+      conflicts.push({
+        topic: `${omit.term} Inclusion`,
+        globalRule: `Remove or avoid "${omit.term}" (${omit.section}).`,
+        jobRule: `Include or highlight "${matchedAdd || omit.term}" in this application.`,
+        combinedSolution: `Keep "${matchedAdd || omit.term}" only where verified in work context rather than cluttering ${omit.section}.`,
+      });
+    }
+  }
+  for (const omit of jobOmits) {
+    const matchedAdd = globalAdds.find(term => matchesResumeOmission(term, omit.term));
+    if (matchedAdd && !conflicts.some(c => c.topic === `${omit.term} Inclusion`)) {
+      conflicts.push({
+        topic: `${omit.term} Inclusion`,
+        globalRule: `Include or highlight "${matchedAdd}" in the CV.`,
+        jobRule: `Remove or avoid "${omit.term}" (${omit.section}).`,
+        combinedSolution: `Keep "${matchedAdd}" concise in Skills or Summary without repeating it inside ${omit.section}.`,
+      });
+    }
+  }
+
+  return conflicts;
+}
+
+/** Combines per-conflict deterministic resolutions into a single plain-English fallback summary. */
+export function buildDeterministicCombinedSummary(conflicts: InstructionConflict[] = []): string {
+  const parts = conflicts.map(c => c.combinedSolution?.trim()).filter(Boolean);
+  if (parts.length) return parts.join(" ");
+  return "Follow your global profile boundaries while weaving in all compatible job-specific focus and skills across both your CV and cover letter.";
+}
+
+/** Builds a concise plain-English preview of the global and job-specific rules queued for tailoring. */
+export function buildInstructionPlanSummary(
+  globalInstructions = "",
+  jobInstructions = "",
+  conflicts: InstructionConflict[] = []
+): string[] {
+  const plan: string[] = [];
+  if (globalInstructions.trim()) {
+    plan.push(`Apply your profile-wide (global) rules to both your tailored CV and cover letter: "${globalInstructions.trim().slice(0, 140)}${globalInstructions.trim().length > 140 ? "..." : ""}"`);
+  }
+  if (jobInstructions.trim()) {
+    plan.push(`Add your job-specific rules for this application: "${jobInstructions.trim().slice(0, 140)}${jobInstructions.trim().length > 140 ? "..." : ""}"`);
+  }
+  if (conflicts.length) {
+    plan.push(`Combine both intents automatically or pick a side for: ${conflicts.map(c => c.topic).join(", ")}.`);
+  }
+  return plan;
 }

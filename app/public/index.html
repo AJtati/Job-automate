@@ -1235,11 +1235,17 @@
       </div>
       <div class="modal-body">
         <p id="policyDecisionMessage" style="font-size: 13px; color: var(--text-primary); margin-bottom: 10px; line-height: 1.5;"></p>
+        <div id="policyDecisionPlan" style="display: none; background: var(--bg-panel-subtle, rgba(255,255,255,0.04)); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; font-size: 12.5px; color: var(--text-secondary); line-height: 1.45;"></div>
+        <div id="policyDecisionCombined" style="display: none; background: rgba(96, 165, 250, 0.1); border: 1px solid rgba(96, 165, 250, 0.35); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; font-size: 12.5px; color: var(--text-primary); line-height: 1.45;"></div>
+        <div id="policyDecisionConflicts" style="display: none; margin-bottom: 12px;"></div>
         <ul id="policyDecisionReasons" style="display: none; font-size: 12.5px; color: var(--text-secondary); margin: 0 0 12px 18px; line-height: 1.5;"></ul>
         <p id="policyDecisionAtsNote" style="font-size: 12px; color: var(--text-secondary); background: rgba(52, 211, 153, 0.08); border: 1px solid rgba(52, 211, 153, 0.25); border-radius: 8px; padding: 10px 12px; line-height: 1.45; margin: 0;"></p>
       </div>
-      <div class="modal-footer" style="display: flex; justify-content: flex-end; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--border-subtle);">
+      <div class="modal-footer" style="display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--border-subtle);">
         <button type="button" class="btn-secondary" id="btnCancelPolicyDecision">Keep Policy</button>
+        <button type="button" class="btn-secondary" id="btnKeepGlobalConflict" style="display: none;">Keep Global Rule</button>
+        <button type="button" class="btn-secondary" id="btnUseJobConflict" style="display: none;">Use Job-Specific Rule</button>
+        <button type="button" class="btn-primary" id="btnCombineConflict" style="display: none;">Use AI Combined Solution</button>
         <button type="button" class="btn-primary" id="btnApplyPolicyDecision">Apply &amp; Bypass Policy</button>
       </div>
     </div>

@@ -327,4 +327,97 @@ describe("policy bypass decision popup in tailorCurrentJob", () => {
     expect(selectedTabCalls).toBe(1);
     expect(job).toMatchObject({ is_deep_tailored: true });
   });
+
+  test("tailorCurrentJob opens conflict modal on instruction_conflict and preserves conflictResolution across chained confirmations", async () => {
+    const profile = { id: "alex", name: "Alex Example" };
+    const job = { id: "gcs", company: "GCS", title: "Platform Engineer", location: "Birmingham", full_jd: "JD" };
+    const calls: Array<Record<string, unknown>> = [];
+    const decisions: Array<Record<string, unknown>> = [];
+    let selectedTabCalls = 0;
+    const responses = [
+      new Response(JSON.stringify({
+        success: false,
+        code: "instruction_conflict",
+        title: "Combine or Choose Conflicting Instructions",
+        error: "Global and job-specific instructions conflict.",
+        plan: ["Apply global rules.", "Combine both rules."],
+        combinedSummary: "Keep summary as a paragraph while weaving all requested job skills into it.",
+        conflicts: [{ topic: "Summary Format", globalRule: "Paragraph", jobRule: "Bullets", combinedSolution: "Paragraph with job keywords." }],
+      }), { status: 409 }),
+      new Response(JSON.stringify({
+        success: false,
+        code: "policy_bypass_required",
+        title: "Authoring Policy Confirmation",
+        error: "Bypass required.",
+        reasons: ["Replace stack"],
+      }), { status: 409 }),
+      new Response(JSON.stringify({
+        success: true,
+        cvPath: "cv/alex/gcs.tex",
+        coverPath: "cover/alex/gcs.tex",
+        tailored_score: 82,
+        base_cv_score: 45,
+        is_deep_tailored: true,
+      }), { status: 200 }),
+    ];
+    const browser = createContext({
+      activeProfile: profile,
+      selectedJob: job,
+      allJobs: [job],
+      profileJobsCache: { [profile.id]: [job] },
+      currentTab: "tab-overview",
+      isTailoringActive: false,
+      tailoringStartedAt: 0,
+      tailoringTarget: null,
+      activeTailoredData: null,
+      btnTailor: { disabled: false },
+      studioContent: { innerHTML: "" },
+      document: {
+        getElementById: () => null,
+        querySelectorAll: () => [],
+      },
+      window: {
+        openPolicyDecisionModal: (d: Record<string, unknown>) => decisions.push(d),
+      },
+      escapeHtml: (v: string) => v,
+      tailoringForSelection: () => false,
+      clearTailoringStepTimers() {},
+      renderTailoringProgressCard() {},
+      updateTailorBtnLabel() {},
+      renderJobs() {},
+      selectJob() { selectedTabCalls++; },
+      async renderCVTab() {},
+      showToast() {},
+      console,
+      async fetch(_url: string, options: RequestInit) {
+        calls.push(JSON.parse(String(options.body)));
+        return responses.shift()!;
+      },
+    });
+    runInContext(uiFunctions("async function tailorCurrentJob(", "async function downloadPDF("), browser);
+
+    await runInContext("tailorCurrentJob(true, true)", browser);
+    expect(decisions[0]).toMatchObject({
+      code: "instruction_conflict",
+      combinedSummary: "Keep summary as a paragraph while weaving all requested job skills into it.",
+      conflicts: [{ topic: "Summary Format", globalRule: "Paragraph", jobRule: "Bullets", combinedSolution: "Paragraph with job keywords." }],
+    });
+
+    await runInContext("tailorCurrentJob(true, true, false, 'combine', 'Keep summary as a paragraph while weaving all requested job skills into it.')", browser);
+    expect(calls[1].conflictResolution).toBe("combine");
+    expect(calls[1].conflictPlan).toBe("Keep summary as a paragraph while weaving all requested job skills into it.");
+    expect(decisions[1]).toMatchObject({
+      code: "policy_bypass_required",
+      conflictResolution: "combine",
+      conflictPlan: "Keep summary as a paragraph while weaving all requested job skills into it.",
+    });
+
+    await runInContext("tailorCurrentJob(true, true, true, 'combine', 'Keep summary as a paragraph while weaving all requested job skills into it.')", browser);
+    expect(calls[2]).toMatchObject({
+      bypassPolicy: true,
+      conflictResolution: "combine",
+      conflictPlan: "Keep summary as a paragraph while weaving all requested job skills into it.",
+    });
+    expect(selectedTabCalls).toBe(1);
+  });
 });
