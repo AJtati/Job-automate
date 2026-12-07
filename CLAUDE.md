@@ -106,3 +106,12 @@ ATS parsers read the PDF's embedded text layer, not the rendered page. Extract i
 - [ ] Email and phone appear as **literal text** in the extraction (icon-glyph noise like `MOBILE-ALT`/`Envelope` is harmless, but a contact detail carried only by an icon or hyperlink is invisible to ATS)
 - [ ] Reading order of the extracted text matches the visual order (single-column stock template is safe; multi-column custom templates are where this breaks)
 - [ ] Posting keywords covered or honestly absent - synonym-only matches tightened to the posting's exact term where truthfully applicable, keywords the profile genuinely supports added to experience bullets, genuine gaps left visible and **never stuffed**
+
+## Default style for messages to the user
+
+Use [ASD-STE100 Simplified Technical English](https://www.asd-ste100.org/) (Issue 9) by default for updates, questions, explanations, and final replies. Follow a different language or style when the user requests it for the task.
+
+- Put the result or main point first. Use short, direct sentences and the active voice. Aim for 20 words or fewer per procedural sentence and 25 words or fewer per descriptive sentence.
+- Use approved words in their approved meanings when you know them. Use one term for one meaning. Keep exact technical names and define unfamiliar terms or abbreviations on first use.
+- Use one action per step. Start each step with a direct verb. Number the steps when the order matters.
+- Apply this default to chat with the user. Follow the task's requirements for code, quoted text, and other deliverables.
