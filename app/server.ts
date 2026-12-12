@@ -9,10 +9,12 @@ import { AIService } from "./ai_service";
 import { analyzeApplication, clearAnalysisCache, type JobInput } from "./application_engine";
 import type { AtsKeyword } from "./ats_keywords";
 import { CvScoreRegression, generateScoreCheckedCv, makeCvComparison, type CvScoreCheck } from "./cv_scoring";
+import { resumeQualityHash, type ResumeQualityReport } from "./resume_quality";
 import { ATS_FONT_BLOCK, createLatexBackbone, upgradeLegacyAtsBackbone, LANGUAGE_PACKS, detectLanguageDeterministically, cleanJobTitle, type SupportedLanguage } from "./resume_engine";
 import { validateATSResumeText, type ATSValidationResult } from "./resume_pdf_validation";
 import { detectPolicyBypassReasons, resumeOmissions, type InstructionConflictResolution } from "./resume_instructions";
 import { extractPdfText as extractPdfTextBundled } from "./pdf_text_extractor";
+import { MAX_REFERENCE_FILE_SIZE, readProfileReference, resolveProfileReferences } from "./profile_references";
 import { parseResumeDeterministically } from "./resume_parser";
 import { taxonomyStore } from "./taxonomy";
 import { SchedulerService, computeNextRun, type ScrapeExecutionResult } from "./scheduler_service";
@@ -49,6 +51,18 @@ const newSponsorsRegistry = new NewSponsorsRegistry(ROOT_DIR);
 // Background refresh new sponsors if cache is empty or stale (>24h)
 newSponsorsRegistry.refresh(false).catch(err => console.error("[NewSponsorsRegistry] Auto-refresh error:", err));
 const searchConfigManager = new SearchConfigManager(ROOT_DIR);
+
+function profileForClient(profile: CandidateProfile) {
+  return {
+    ...profile,
+    referenceDocuments: profile.referenceDocuments?.map(({ id, fileName }) => ({ id, fileName })),
+  };
+}
+
+function profilesForClient() {
+  const data = profilesManager.getAll();
+  return { ...data, profiles: data.profiles.map(profileForClient) };
+}
 
 mkdirSync(join(ROOT_DIR, "job_scraper"), { recursive: true });
 mkdirSync(join(ROOT_DIR, "cv"), { recursive: true });
@@ -834,6 +848,17 @@ function atsReviewKey(profile: CandidateProfile, target: JobInput): string {
 
 function currentAtsReview(profile: CandidateProfile, target: JobInput, saved?: AtsKeywordReview): AtsKeywordReview | undefined {
   return saved?.keywords?.length && saved.key === atsReviewKey(profile, target) ? saved : undefined;
+}
+
+function cvQualityOptions(service: AIService, finish: (content: string) => string = content => content) {
+  return {
+    context: () => service.getResumeQualityContext(),
+    report: () => service.getLastTailorReport(),
+    repair: async (feedback: string, content: string) => {
+      const repaired = await service.repairTailoredCV(feedback, content);
+      return repaired ? finish(repaired) : undefined;
+    },
+  };
 }
 
 async function getAtsReview(service: AIService, profile: CandidateProfile, target: JobInput, saved?: AtsKeywordReview): Promise<AtsKeywordReview | undefined> {
@@ -2245,6 +2270,8 @@ serve({
           is_deep_tailored: profileTailored?.is_deep_tailored ?? (item.profileId === activeProfile.id ? item.is_deep_tailored : undefined),
           tailor_report: profileTailored?.tailor_report ?? (item.profileId === activeProfile.id ? item.tailor_report : undefined),
           ats_score_check: profileTailored?.ats_score_check,
+          cv_quality: profileTailored?.cv_quality,
+          cv_english_quality: profileTailored?.cv_english_quality,
           portal: item.portal || (isImported ? "external-url" : "linkedin-search"),
           is_imported: isImported,
           imported: isImported,
@@ -2283,6 +2310,8 @@ serve({
               analysis: cvOwner.analysis,
               baseline_analysis: cvOwner.baseline_analysis,
               ats_score_check: cvOwner.ats_score_check,
+              cv_quality: cvOwner.cv_quality,
+              cv_english_quality: cvOwner.cv_english_quality,
               tailor_report: cvOwner.tailor_report,
             } : {}),
             id: (existing.id?.startsWith("ext_") ? existing.id : job.id?.startsWith("ext_") ? job.id : (existing.id || job.id)),
@@ -2349,7 +2378,7 @@ serve({
 
     // API: GET /api/profiles (List all candidate profiles)
     if (url.pathname === "/api/profiles" && req.method === "GET") {
-      return new Response(JSON.stringify(profilesManager.getAll()), {
+      return new Response(JSON.stringify(profilesForClient()), {
         headers: { "Content-Type": "application/json" }
       });
     }
@@ -2366,7 +2395,7 @@ serve({
 
         return new Response(JSON.stringify({
           success: true,
-          activeProfile: active,
+          activeProfile: profileForClient(active),
           activeProfileId: active.id,
           scheduleStatus: scheduleStatus.activeProfileSchedule,
           relevantJobsCount,
@@ -2384,9 +2413,13 @@ serve({
     if (url.pathname === "/api/profiles" && req.method === "POST") {
       try {
         const body = await req.json();
+        if (body.referenceDocuments !== undefined) {
+          body.referenceDocuments = resolveProfileReferences(body.referenceDocuments,
+            profilesManager.getProfile(body.id)?.referenceDocuments);
+        }
         const saved = profilesManager.saveProfile(body);
         clearAnalysisCache();
-        return new Response(JSON.stringify({ success: true, profile: saved }), {
+        return new Response(JSON.stringify({ success: true, profile: profileForClient(saved) }), {
           headers: { "Content-Type": "application/json" }
         });
       } catch (err: any) {
@@ -2399,11 +2432,26 @@ serve({
       try {
         const body = await req.json();
         const ok = profilesManager.deleteProfile(body.id);
-        return new Response(JSON.stringify({ success: ok, all: profilesManager.getAll() }), {
+        return new Response(JSON.stringify({ success: ok, all: profilesForClient() }), {
           headers: { "Content-Type": "application/json" }
         });
       } catch (err: any) {
         return new Response(JSON.stringify({ success: false, error: err.message }), { status: 400 });
+      }
+    }
+
+    // Read the file locally. The profile form saves the extracted text with the other edits.
+    if (url.pathname === "/api/profiles/reference-document" && req.method === "POST") {
+      try {
+        if (Number(req.headers.get("content-length")) > MAX_REFERENCE_FILE_SIZE + 65536) {
+          return Response.json({ success: false, error: "Choose a file of 10 MB or less." }, { status: 413 });
+        }
+        const file = (await req.formData()).get("file");
+        if (!(file instanceof File)) return Response.json({ success: false, error: "Choose a document to add." }, { status: 400 });
+        return Response.json({ success: true, document: await readProfileReference(file) });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "The document could not be read.";
+        return Response.json({ success: false, error: message }, { status: 400 });
       }
     }
 
@@ -2564,7 +2612,7 @@ serve({
         const saved = profilesManager.saveProfile(newProfile);
         profilesManager.setActiveProfile(saved.id);
 
-        return new Response(JSON.stringify({ ...response, profile: saved }), {
+        return new Response(JSON.stringify({ ...response, profile: profileForClient(saved) }), {
           headers: { "Content-Type": "application/json" }
         });
       } catch (err: any) {
@@ -2644,18 +2692,19 @@ serve({
           const scoringJob = review ? { ...scoringTarget, atsKeywords: review.keywords } : scoringTarget;
           const comparison = makeCvComparison(activeProfile, scoringJob, language);
           const read = (path: string) => path ? readFileSync(join(ROOT_DIR, path), "utf-8") : "";
+          const finishCvEdit = (content: string) => {
+            if (edit.mode === "concise") return makeResumeConcise(content);
+            if (edit.mode === "remove" && term && !resumeOmissions(prompt).length) return removeGroundedTerm(content, term);
+            return content;
+          };
           const generateCv = (lang: SupportedLanguage, previousPath: string) =>
             generateScoreCheckedCv(lang === language ? comparison : makeCvComparison(activeProfile, scoringJob, lang, comparison.profileAnalysis),
-              async feedback => {
-                let content = await editService.generateTailoredCV(activeProfile, target, lang, true, cvInstructions, feedback);
-                if (edit.mode === "concise") content = makeResumeConcise(content);
-                if (edit.mode === "remove" && term && !resumeOmissions(prompt).length) content = removeGroundedTerm(content, term);
-                return content;
-              },
+              async feedback => finishCvEdit(await editService.generateTailoredCV(activeProfile, target, lang, true, cvInstructions, feedback)),
               {
                 previousContent: savedProfileDocuments.profile_version === activeProfile.profileVersion ? read(previousPath) : undefined,
                 retry: editService.getConfig().provider !== "builtin",
                 allowBaseFallback: false,
+                quality: cvQualityOptions(editService, finishCvEdit),
               });
           const generateCover = async (lang: SupportedLanguage, cvTex?: string) => {
             const content = await editService.generateTailoredCoverLetter(activeProfile, target, lang, true, prompt, false, cvTex);
@@ -2664,9 +2713,10 @@ serve({
           const draft = editCv ? await generateCv(language, savedCv) : undefined;
           const cvContent = draft?.content ?? read(cvPath);
           const cvScoreCheck = editCv ? draft?.scoreCheck : savedProfileDocuments.ats_score_check;
-          const report = editCv ? editService.getLastTailorReport() : savedProfileDocuments.tailor_report;
+          const report = editCv ? draft?.tailorReport : savedProfileDocuments.tailor_report;
           const coverContent = editCover ? await generateCover(language, cvContent) : read(coverPath);
-          const cvEnglishContent = english && editCv ? (await generateCv("en", existingPath(editions.cv_english_file))).content : "";
+          const englishDraft = english && editCv ? await generateCv("en", existingPath(editions.cv_english_file)) : undefined;
+          const cvEnglishContent = englishDraft?.content || "";
           const coverEnglishContent = english && editCover ? await generateCover("en", cvEnglishContent || read(editions.cv_english_file)) : "";
 
           const seen = readSeenJobs();
@@ -2698,6 +2748,7 @@ serve({
               applied_global_instructions: activeProfile.globalResumeInstructions || "",
               profile_version: activeProfile.profileVersion || 1, is_deep_tailored: true, tailor_report: report,
               ats_keyword_review: review,
+              cv_quality: draft?.quality, cv_english_quality: englishDraft?.quality,
             } : {}),
             cv_file: cvPath,
             cover_file: coverPath,
@@ -2747,7 +2798,10 @@ serve({
             language,
             languageName: LANGUAGE_PACKS[language].name,
             hasDualLanguage: Boolean(cvEnglishPath || coverEnglishPath),
-            ...(editCv ? { user_instructions: cvInstructions, tailorReport: report, is_deep_tailored: true } : {}),
+            ...(editCv ? {
+              user_instructions: cvInstructions, tailorReport: report, is_deep_tailored: true,
+              cv_quality: draft?.quality, cv_english_quality: englishDraft?.quality,
+            } : {}),
             cvContent,
             coverContent,
             analysis: tailoredAnalysis,
@@ -2795,7 +2849,7 @@ serve({
             jobId: newJob.id,
             explanation: `Imported "${newJob.title} at ${newJob.company}" from the URL. Preparing the application.`,
             profileUpdates: outcome.profileUpdates,
-            activeProfile: profilesManager.getActiveProfile()
+            activeProfile: profileForClient(profilesManager.getActiveProfile())
           }), {
             headers: { "Content-Type": "application/json" }
           });
@@ -2807,7 +2861,7 @@ serve({
           profileUpdates: outcome.profileUpdates,
           feedFilters: outcome.feedFilters,
           action: outcome.action || "update_profile",
-          activeProfile: profilesManager.getActiveProfile()
+          activeProfile: profileForClient(profilesManager.getActiveProfile())
         }), {
           headers: { "Content-Type": "application/json" }
         });
@@ -3307,11 +3361,15 @@ serve({
           retry: tailorService.getConfig().provider !== "builtin",
           allowBaseFallback: !appliedInstructions.trim(),
           bypassScoreGuard: isBypassPolicy,
+          quality: cvQualityOptions(tailorService),
         };
 
         let cvContent = "";
         let coverContent = "";
         let cvScoreCheck: CvScoreCheck | undefined;
+        let cvQuality: ResumeQualityReport | undefined = storedProfileTailoring.cv_quality;
+        let cvEnglishQuality: ResumeQualityReport | undefined = storedProfileTailoring.cv_english_quality;
+        let primaryTailorReport = storedProfileTailoring.tailor_report;
         const writes: Array<[string, string]> = [];
 
         // Regenerate if force requested, user instructions provided, file doesn't exist, deep alignment changed, or file is a legacy basic stub / wrong language
@@ -3332,14 +3390,14 @@ serve({
             { ...scoreOptions, previousContent: profileContentChanged ? undefined : savedCv });
           cvContent = draft.content;
           cvScoreCheck = draft.scoreCheck;
+          cvQuality = draft.quality;
+          primaryTailorReport = draft.tailorReport;
           writes.push([cvFullPath, cvContent]);
         } else {
           cvContent = savedCv;
           cvScoreCheck = storedProfileTailoring.ats_score_check;
         }
 
-        const primaryTailorReport = cvScoreCheck?.outcome === "kept_base" ? null
-          : tailorService.getLastTailorReport() ?? storedProfileTailoring.tailor_report;
         const isCoverStale = !existsSync(coverFullPath) || needsRegeneration || (() => {
           const content = readFileSync(coverFullPath, "utf-8");
           if (content.split("\n").length < 20) return true;
@@ -3385,6 +3443,7 @@ serve({
               feedback => tailorService.generateTailoredCV(activeProfile, resumeTarget, "en", isDeepTailor, appliedInstructions, feedback, isBypassPolicy, resolvedConflict, resolvedConflictPlan),
               { ...scoreOptions, previousContent: profileContentChanged ? undefined : savedEnglishCv });
             cvEnglishContent = draft.content;
+            cvEnglishQuality = draft.quality;
             writes.push([cvEnFull, cvEnglishContent]);
           } else {
             cvEnglishContent = savedEnglishCv;
@@ -3441,6 +3500,8 @@ serve({
             baseline_score: baselineAnalysis.overallScore,
             base_cv_score: baseCvScore,
             ats_score_check: cvScoreCheck,
+            cv_quality: cvQuality,
+            cv_english_quality: isNonEnglish ? cvEnglishQuality : undefined,
             is_deep_tailored: isDeepTailor,
             policy_bypassed: isBypassPolicy,
             user_instructions: effectiveInstructions,
@@ -3497,6 +3558,8 @@ serve({
           base_cv_score: baseCvScore,
           tailored_score: tailoredAnalysis.overallScore,
           ats_score_check: cvScoreCheck,
+          cv_quality: cvQuality,
+          cv_english_quality: isNonEnglish ? cvEnglishQuality : undefined,
           is_deep_tailored: isDeepTailor,
           policy_bypassed: isBypassPolicy,
           tailorReport,
@@ -3842,7 +3905,8 @@ serve({
       const fullPath = resolve(ROOT_DIR, docPath);
       if (existsSync(fullPath) && !fullPath.toLowerCase().endsWith(".pdf")) {
         const content = readFileSync(fullPath, "utf-8");
-        return new Response(JSON.stringify({ content, path: docPath }), {
+        const documentHash = url.searchParams.has("qualityHash") ? resumeQualityHash(content) : undefined;
+        return new Response(JSON.stringify({ content, path: docPath, documentHash }), {
           headers: { "Content-Type": "application/json" }
         });
       }

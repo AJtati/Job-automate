@@ -206,8 +206,9 @@ POLICY_DIR="$APP_RESOURCES/.claude/skills/job-application-assistant"
 mkdir -p "$POLICY_DIR"
 cp "$REPO_DIR/.claude/skills/job-application-assistant/10-ai-resume-authoring.md" "$POLICY_DIR/"
 cp "$REPO_DIR/package.json" "$REPO_DIR/bun.lock" "$APP_RESOURCES/"
-mkdir -p "$APP_RESOURCES/node_modules"
-cp -R "$REPO_DIR/node_modules/pdfjs-dist" "$APP_RESOURCES/node_modules/"
+mkdir -p "$APP_RESOURCES/node_modules/@xmldom"
+cp -R "$REPO_DIR/node_modules/pdfjs-dist" "$REPO_DIR/node_modules/fflate" "$APP_RESOURCES/node_modules/"
+cp -R "$REPO_DIR/node_modules/@xmldom/xmldom" "$APP_RESOURCES/node_modules/@xmldom/"
 
 # Bundle the exact zero-dependency scraper sources used by the server. Do not
 # package node_modules or any local candidate/job data.

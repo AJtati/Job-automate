@@ -831,6 +831,35 @@ html[data-platform="windows"] .titlebar input {
   letter-spacing: -0.01em;
 }
 
+.meta-pill.status-needs-review {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+.resume-quality-report {
+  max-width: 820px;
+  margin: 0 auto 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.resume-quality-report summary {
+  cursor: pointer;
+}
+
+.resume-quality-report p,
+.resume-quality-report ul {
+  margin: 8px 0 0;
+}
+
+.resume-quality-report ul {
+  padding-inline-start: 20px;
+}
+
 .meta-pill.status-applied,
 .status-badge.applied {
   background: rgba(10, 132, 255, 0.15);
@@ -2778,6 +2807,53 @@ html[data-platform="windows"] .titlebar input {
   font-size: 11px;
   color: var(--text-tertiary);
   margin-top: 4px;
+}
+
+.profile-references {
+  margin-bottom: 16px;
+  padding: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+}
+
+.profile-references-header,
+.profile-reference-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.profile-references h4 {
+  margin: 0 0 4px;
+  font-size: 13px;
+}
+
+.profile-references p {
+  margin: 4px 0 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.profile-references p:empty,
+.profile-reference-list:empty {
+  display: none;
+}
+
+.profile-references .btn-secondary {
+  flex-shrink: 0;
+}
+
+.profile-reference-list {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.profile-reference-list li {
+  padding: 6px 0;
+  border-top: 1px solid var(--border-subtle);
+  overflow-wrap: anywhere;
 }
 
 /* In-Modal Direct Resume Upload & AI Auto-Fill Card */

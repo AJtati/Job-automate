@@ -1,6 +1,7 @@
 import type { CandidateProfile } from "./profiles_manager";
 import { escapeLatex, LANGUAGE_PACKS } from "./resume_engine";
-import { certificationInstructions, containsResumeTerm, declaredResumeSkills, matchesResumeOmission, requestedCertificationIdentifiers, requestedResumeDesignation, requestedSummaryKeywords, resumeOmissions, summaryFormat } from "./resume_instructions";
+import { certificationInstructions, containsResumeTerm, containsWorkSkill, declaredResumeSkills, experienceKeywords, matchesResumeOmission, requestedCertificationIdentifiers, requestedResumeDesignation, requestedResumeProjects, requestedSummaryKeywords, resumeOmissions, summaryFormat } from "./resume_instructions";
+import { formatTechnologyName } from "./taxonomy";
 
 export type ResumeInstructionCheck = { instruction: string; status: "verified" | "needs_review" };
 
@@ -24,7 +25,7 @@ function normalizeATSCheckText(value: string): string {
 
 const latexArgument = String.raw`\{((?:\\[{}]|\{[^{}]*\}|[^{}])*)\}`;
 
-function visibleLatexText(value: string): string {
+export function visibleLatexText(value: string): string {
   return value.replace(/\\textbackslash\{\}/g, "\\")
     .replace(/\\textascii(tilde|circum)\{\}/g, (_, symbol) => symbol === "tilde" ? "~" : "^")
     .replace(/\\(?:textbf|textit|emph)\{([^{}]*)\}/g, "$1")
@@ -54,6 +55,34 @@ const allSectionTitles = new Set(Object.values(sectionTitles).flatMap(titles => 
 
 function findSourceHeadings(body: string) {
   return [...body.matchAll(new RegExp(String.raw`\\section\*?(?:\s*\[[^\]]*\])?\s*${latexArgument}`, "g"))];
+}
+
+export function readResumeSections(latex: string) {
+  const body = (latex.split(/\\begin\{document\}/i).at(-1) || "").replace(/(?<!\\)%.*$/gm, "");
+  const headings = findSourceHeadings(body);
+  const sections = new Map<ResumeSection, string>();
+  for (const [index, heading] of headings.entries()) {
+    const title = normalizeHeading(heading[1]);
+    const section = (Object.keys(sectionTitles) as ResumeSection[]).find(key => sectionTitles[key].has(title));
+    if (!section) continue;
+    const content = body.slice(heading.index + heading[0].length, headings[index + 1]?.index);
+    sections.set(section, [sections.get(section), content].filter(Boolean).join("\n"));
+  }
+  return { body, sections };
+}
+
+export function resumeItems(section = ""): string[] {
+  return [...section.matchAll(new RegExp(String.raw`\\resumeItem\s*${latexArgument}`, "g"))]
+    .map(item => visibleLatexText(item[1]).trim());
+}
+
+export function resumeEntries(section = "", command: "resumeSubheading" | "resumeProjectHeading") {
+  const count = command === "resumeSubheading" ? 4 : 2;
+  const matches = [...section.matchAll(new RegExp(`\\\\${command}\\s*${Array(count).fill(latexArgument).join("\\s*")}`, "g"))];
+  return matches.map((match, index) => ({
+    fields: match.slice(1).map(visibleLatexText),
+    bullets: resumeItems(section.slice(match.index + match[0].length, matches[index + 1]?.index)),
+  }));
 }
 
 export function verifyResumeInstructions(latex: string, instructions?: string, pdfText?: string): ResumeInstructionCheck[] {
@@ -101,6 +130,25 @@ export function verifyResumeInstructions(latex: string, instructions?: string, p
   if (declaredSkills.length) {
     const skillList = visibleLatexText(find("skills").text);
     check(`List declared skills in Technical Skills: ${declaredSkills.join(", ")}`, declaredSkills.every(skill => containsResumeTerm(skillList, skill)));
+  }
+
+  const workTerms = experienceKeywords(instructions);
+  if (workTerms.length) {
+    const work = find("experience");
+    const bullets = resumeItems(sourceSectionText(work.sourceIndex));
+    const omissions = resumeOmissions(instructions).filter(edit => edit.section === "resume" || edit.section === "experience");
+    for (const term of workTerms) {
+      if (omissions.some(edit => matchesResumeOmission(term, edit.term))) continue;
+      const skill = formatTechnologyName(term);
+      check(`Show ${term} in a Work Experience bullet`, bullets.some(bullet => containsWorkSkill(bullet, skill)) &&
+        (!lines || containsWorkSkill(visibleLatexText(work.text), skill)));
+    }
+  }
+  for (const project of requestedResumeProjects(instructions)) {
+    const section = find("projects");
+    const headings = resumeEntries(sourceSectionText(section.sourceIndex), "resumeProjectHeading");
+    check(`Include ${project} in Projects`, headings.some(entry => containsResumeTerm(entry.fields[0], project)) &&
+      (!lines || containsResumeTerm(visibleLatexText(section.text), project)));
   }
 
   const format = summaryFormat(instructions);

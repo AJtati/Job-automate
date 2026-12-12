@@ -413,13 +413,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         openPanel.canChooseDirectories = false
         openPanel.allowsMultipleSelection = parameters.allowsMultipleSelection
         openPanel.prompt = "Select"
-        openPanel.message = "Choose your resume file (.pdf, .tex, .txt, .md)"
+        openPanel.message = "Choose a document"
         openPanel.allowsOtherFileTypes = true
 
         if #available(macOS 12.0, *) {
             var types: [UTType] = [.pdf, .plainText, .text]
-            if let texType = UTType(filenameExtension: "tex") { types.append(texType) }
-            if let mdType = UTType(filenameExtension: "md") { types.append(mdType) }
+            types.append(contentsOf: ["tex", "md", "markdown", "docx", "odt"].compactMap { UTType(filenameExtension: $0) })
             openPanel.allowedContentTypes = types
         }
 

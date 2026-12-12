@@ -34,7 +34,7 @@ if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
 New-Item -ItemType Directory -Path $PackageRoot -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $PackageRoot "runtime") -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $PackageRoot "bin") -Force | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $PackageRoot "node_modules\pdfjs-dist") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $PackageRoot "node_modules\@xmldom") -Force | Out-Null
 
 Push-Location $RepoRoot
 try {
@@ -67,7 +67,10 @@ Remove-Item (Join-Path $PackageRoot "app\tests") -Recurse -Force -ErrorAction Si
 Copy-Item (Join-Path $RepoRoot "bin\launch-app.ps1") (Join-Path $PackageRoot "bin")
 Copy-Item (Join-Path $RepoRoot "package.json") $PackageRoot
 Copy-Item (Join-Path $RepoRoot "bun.lock") $PackageRoot
-Copy-Item (Join-Path $RepoRoot "node_modules\pdfjs-dist\*") (Join-Path $PackageRoot "node_modules\pdfjs-dist") -Recurse
+foreach ($Module in @("pdfjs-dist", "fflate", "@xmldom\xmldom")) {
+    $Target = Split-Path (Join-Path $PackageRoot "node_modules\$Module") -Parent
+    Copy-Item (Join-Path $RepoRoot "node_modules\$Module") $Target -Recurse
+}
 New-Item -ItemType Directory -Path (Join-Path $PackageRoot "tools") -Force | Out-Null
 Copy-Item (Join-Path $RepoRoot "tools\scrape_jobspy.py") (Join-Path $PackageRoot "tools") -ErrorAction SilentlyContinue
 

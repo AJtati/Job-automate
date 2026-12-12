@@ -336,6 +336,29 @@ export function experienceKeywords(instructions = ""): string[] {
   return unique;
 }
 
+export function requestedResumeProjects(instructions = ""): string[] {
+  const result = new Set<string>();
+  const add = (value: string) => {
+    const name = value.trim().replace(/^["'“‘]|["'”’]$/g, "").trim();
+    if (name && name.length <= 100 && !/^(?:my |the )?(?:these |following )?(?:projects?|project details|details|this|it|them)$/i.test(name)) result.add(name);
+  };
+  let list = false;
+  for (const line of instructions.split(/\r?\n/)) {
+    if (list && !line.trim()) continue;
+    const item = list && line.match(/^\s*(?:[-*•]|\d+[.)])\s+(.+)/)?.[1];
+    if (item) {
+      add(item.split(/\s*(?:\||:|\s+[–—-]\s+)\s*/, 1)[0]);
+      continue;
+    }
+    list = /\b(?:add|include|list|show)\s+(?:(?:my|these|the following)\s+)?projects?\s*:\s*$/i.test(line);
+    for (const clause of line.split(/;|[.!?](?=\s|$)/)) {
+      const inline = clause.match(/\b(?:add|include|place|put|list|show)\s+(.+?)\s+(?:under|in|to)\s+(?:the\s+)?(?:technical\s+)?projects?(?:\s+section)?\b/i);
+      if (inline) add(inline[1]);
+    }
+  }
+  return [...result];
+}
+
 // A user's declaration supplies skill evidence for this CV. It supplies no employer or task.
 export function declaredResumeSkills(instructions = ""): string[] {
   const declaration = /\bI\s+(?:(?:have|had)\s+)?(?:worked (?:with|on)|used|have (?:hands-on )?experience (?:with|in))\b|\bI['’]ve\s+(?:used|worked (?:with|on))\b|\bmy (?:hands-on )?experience includes\b/i;

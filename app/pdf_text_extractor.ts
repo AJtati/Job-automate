@@ -12,7 +12,7 @@ type PDFTextItem = {
  * PDF.js runs in-process in Bun, so packaged apps do not need Python, Poppler,
  * Swift command-line tools, or a browser executable to import resume PDFs.
  */
-export async function extractPdfText(bytes: Uint8Array): Promise<string> {
+export async function extractPdfText(bytes: Uint8Array, { maxPages = Infinity } = {}): Promise<string> {
   const loadingTask = getDocument({
     data: new Uint8Array(bytes),
     disableFontFace: true,
@@ -23,6 +23,7 @@ export async function extractPdfText(bytes: Uint8Array): Promise<string> {
 
   try {
     const document = await loadingTask.promise;
+    if (document.numPages > maxPages) throw new Error(`The PDF exceeds the ${maxPages}-page limit. Split it into smaller files.`);
     const pages: string[] = [];
 
     for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber += 1) {

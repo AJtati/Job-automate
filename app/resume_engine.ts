@@ -3,6 +3,7 @@ import { buildGroundedSummary, applyUserInstructionsToSummary, applyUserInstruct
 import type { CandidateProfile, WorkExperience } from "./profiles_manager";
 import { detectProfessionDomain, sanitizeAndCategorizeSkills } from "./taxonomy";
 import { certificationInstructions, containsResumeTerm, looksLikeCertificationPromptLeak, matchesResumeOmission, omitFromSkills, omitSponsorshipDisclosureFromCoverLetter, resumeOmissions, summaryFormat, summarySentences } from "./resume_instructions";
+import { uniqueResumeBullets } from "./resume_draft";
 
 const TOKENS = {
   header: "%%CANDIDATE_HEADER%%",
@@ -455,7 +456,7 @@ function experience(profile: CandidateProfile, analysis: ApplicationAnalysis, la
 
   const ordered = keepDraftOrder ? validExp : rankExperienceForJob(validExp, analysis);
   return ordered.map(item => {
-    const validBullets = (item.bullets || []).filter(b => b && b.trim().length > 0);
+    const validBullets = uniqueResumeBullets(item.bullets || []);
     const bullets = validBullets.map(bullet => `  \\resumeItem{${escapeLatex(bullet)}}`).join("\n");
     const bulletBlock = validBullets.length > 0 ? `\n\\resumeItemListStart\n${bullets}\n\\resumeItemListEnd` : "";
     const company = item.company?.trim() || "";
@@ -469,10 +470,11 @@ function experience(profile: CandidateProfile, analysis: ApplicationAnalysis, la
 function projects(profile: CandidateProfile): string {
   if (!profile.projects?.length) return "";
   const rows = profile.projects.map(project => {
-    const validBullets = (project.bullets || []).filter(b => b && b.trim().length > 0);
+    const validBullets = uniqueResumeBullets(project.bullets || []);
     const bullets = validBullets.map(bullet => `  \\resumeItem{${escapeLatex(bullet)}}`).join("\n");
     const bulletBlock = validBullets.length > 0 ? `\n\\resumeItemListStart\n${bullets}\n\\resumeItemListEnd` : "";
-    return `\\resumeProjectHeading{\\textbf{${escapeLatex(project.name)}} | \\emph{${escapeLatex(project.tools)}}}{${escapeLatex(project.category || "")}}${bulletBlock}`;
+    const tools = project.tools ? ` | \\emph{${escapeLatex(project.tools)}}` : "";
+    return `\\resumeProjectHeading{\\textbf{${escapeLatex(project.name)}}${tools}}{${escapeLatex(project.category || "")}}${bulletBlock}`;
   }).join("\n");
   return `\\section{Technical Projects}\n\\resumeSubHeadingListStart\n${rows}\n\\resumeSubHeadingListEnd`;
 }
@@ -1054,21 +1056,17 @@ export function renderTailoredResume(
       .replace(/\\section\{Certifications\}/g, `\\section{${pack.certificationsTitle}}`);
   }
 
-  const resolvedSummary = draft ? "" : summary || buildGroundedSummary(profile, job, analysis, resolvedLang, userInstructions);
+  const draftedSummary = Array.isArray(draft?.summary)
+    ? draft.summary.map(item => `• ${item}`).join("\n") : draft?.summary;
+  const resolvedSummary = draftedSummary ?? (summary || buildGroundedSummary(profile, job, analysis, resolvedLang, userInstructions));
   const instructedSummary = applyUserInstructionsToSummary(resolvedSummary, userInstructions);
-  const style = summaryFormat(userInstructions);
+  const style = summaryFormat(userInstructions) || (Array.isArray(draft?.summary) ? "bullets" : undefined);
   const omitSummary = (text: string) => (certOptions.omit && describesCredential(text)) || omits("summary", text);
   const visibleSummary = omitSummary(instructedSummary)
     ? summarySentences(instructedSummary, resolvedLang).filter(sentence => !omitSummary(sentence)).map(sentence => `• ${sentence}`).join("\n")
     : instructedSummary;
   const formattedSummary = formatSummary(visibleSummary, style, resolvedLang);
-  const summaryContent = draft
-    ? Array.isArray(draft.summary)
-      ? draft.summary.length
-        ? `\\resumeItemListStart\n${draft.summary.map(item => `\\resumeItem{${escapeLatex(item)}}`).join("\n")}\n\\resumeItemListEnd`
-        : ""
-      : draft.summary ? `{\\small{${escapeLatex(draft.summary)}}}` : ""
-    : formattedSummary && style !== "bullets" ? `{${formattedSummary}}` : formattedSummary;
+  const summaryContent = formattedSummary && style !== "bullets" ? `{${formattedSummary}}` : formattedSummary;
   if (!summaryContent) backbone = removeEmptyBackboneSection(backbone, TOKENS.summary);
   const visibleProfile = omissions.some(edit => edit.section === "experience" || edit.section === "resume") ? {
     ...profile,

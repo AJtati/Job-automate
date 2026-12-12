@@ -406,6 +406,19 @@
         </div>
         <form id="profileForm">
           <input type="hidden" id="formProfileId" />
+          <section class="profile-references" aria-labelledby="profileReferencesTitle">
+            <div class="profile-references-header">
+              <div>
+                <h4 id="profileReferencesTitle">Work and project references</h4>
+                <p>Add documents about your work. Your AI provider uses relevant excerpts during résumé tailoring.</p>
+              </div>
+              <button type="button" id="btnAddProfileReferences" class="btn-secondary">Add files</button>
+            </div>
+            <input type="file" id="profileReferenceFiles" accept=".md,.markdown,.txt,.tex,.pdf,.docx,.odt" multiple hidden>
+            <p>PDF, Word (.docx), OpenDocument (.odt), Markdown, LaTeX, or text. Up to 10 MB per file.</p>
+            <ul id="profileReferenceList" class="profile-reference-list"></ul>
+            <p id="profileReferenceStatus" role="status"></p>
+          </section>
           <div class="form-grid-2">
             <div class="form-group">
               <label>Full Name</label>

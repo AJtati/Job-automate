@@ -3,6 +3,22 @@ import type { CandidateProfile } from "./profiles_manager";
 type DraftSections = Pick<CandidateProfile, "experience" | "education" | "certifications" | "projects" | "skills">;
 export type ResumeDraft = DraftSections & { designation: string; summary: string | string[] };
 
+export function isUsableResumeBullet(text: string): boolean {
+  if (typeof text !== "string") return false;
+  const content = text.trim().replace(/^[\s•*([\-]+|[\s.)\]:;!?]+$/g, "");
+  return /[\p{L}\p{N}]/u.test(content) && !/^(?:n\s*\/?\s*a|none|null|nil|tbd|not applicable|not available)$/i.test(content);
+}
+
+export function uniqueResumeBullets(bullets: string[]): string[] {
+  const unique = new Map<string, string>();
+  for (const bullet of bullets) {
+    if (!isUsableResumeBullet(bullet)) continue;
+    const key = bullet.trim().toLowerCase().replace(/\s+/g, " ").replace(/[.!?]+$/, "");
+    if (!unique.has(key)) unique.set(key, bullet.trim());
+  }
+  return [...unique.values()];
+}
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const isText = (value: unknown): value is string => typeof value === "string";

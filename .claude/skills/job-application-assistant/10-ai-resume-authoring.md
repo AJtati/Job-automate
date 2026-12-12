@@ -40,6 +40,7 @@ For each request, identify: (1) the requested action, (2) the target document an
 - When a skill is unfamiliar, add it as a new, profession-appropriate term instead of dropping it or forcing it into an unrelated category. Normalize spelling and duplicates while preserving distinct concepts.
 - Cover relevant required terms in natural prose and in the sections the user requests. Deduplicate acronyms and full forms. Use Technical Skills for concise coverage and experience or project bullets to show context where supported.
 - Do not claim a keyword is candidate experience merely because it appears in the posting. Do not paste the posting or a raw keyword list into a CV.
+- Use work and project references for specific tasks the candidate performed. Attribute each task to the employer or project named in its source and keep the documented contribution and outcome.
 - Keep base and tailored ATS comparisons on the same rubric. Retry or preserve the stronger valid CV when the model accidentally drops supported content. Never alter a score to hide a regression or count unsupported claims as a match.
 - Treat ATS coverage as a writing goal, not a reason to paste a keyword list. Use concise exact terms in Skills and natural evidence in relevant work or project bullets when the user requests that placement.
 

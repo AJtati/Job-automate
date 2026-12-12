@@ -112,8 +112,8 @@ describe("application workspace races", () => {
 
   test("a late CV fetch cannot replace the same posting's preview in another profile", async () => {
     const cvContainer = { innerHTML: "" };
-    const first = { ...posting("a"), cv_file: "cv/alex/a.tex" };
-    const second = { ...posting("a"), cv_file: "cv/sam/a.tex" };
+    const first = { ...posting("a"), cv_file: "cv/alex/a.tex", cv_quality: { status: "ready", documentHash: "alex-hash" } };
+    const second = { ...posting("a"), cv_file: "cv/sam/a.tex", cv_quality: { status: "needs_review", issues: [{ message: "Show PostgreSQL in Work Experience" }], documentHash: "sam-hash" } };
     const requests: Array<(value: Response) => void> = [];
     const browser = createContext({
       selectedJob: first, activeProfile: profile, currentTab: "tab-cv", currentDocLang: "native",
@@ -124,16 +124,22 @@ describe("application workspace races", () => {
       fetch: () => new Promise<Response>(resolve => { requests.push(resolve); }),
     });
     runInContext(uiFunctions("function safePdfPart(", "function cleanLatexText(")
-      + uiFunctions("async function renderCVTab(", "async function renderCoverTab("), browser);
+      + uiFunctions("function renderResumeQuality(", "async function renderCoverTab("), browser);
     const oldPreview = runInContext("renderCVTab()", browser);
     browser.activeProfile = anotherProfile;
     browser.selectedJob = second;
     const newPreview = runInContext("renderCVTab()", browser);
-    requests[1](response({ content: "Sam's profile CV" }));
+    requests[1](response({ content: "Sam's profile CV", documentHash: "sam-hash" }));
     await newPreview;
-    requests[0](response({ content: "Alex's profile CV" }));
+    requests[0](response({ content: "Alex's profile CV", documentHash: "alex-hash" }));
     await oldPreview;
     expect(cvContainer.innerHTML).toBe("Sam's profile CV");
+    expect(browser.studioContent.innerHTML).toContain("Needs review");
+    expect(browser.studioContent.innerHTML).toContain("Show PostgreSQL in Work Experience");
+    const editedPreview = runInContext("renderCVTab()", browser);
+    requests[2](response({ content: "Sam's edited CV", documentHash: "different-hash" }));
+    await editedPreview;
+    expect(browser.studioContent.innerHTML).not.toContain("Needs review");
   });
 });
 

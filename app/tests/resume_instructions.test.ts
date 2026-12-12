@@ -10,6 +10,7 @@ import { extractPdfText } from "../pdf_text_extractor";
 import type { CandidateProfile } from "../profiles_manager";
 import { renderTailoredResume } from "../resume_engine";
 import { parseResumeDraft } from "../resume_draft";
+import { resumeQualityHash } from "../resume_quality";
 import { certificationInstructions, containsResumeTerm, declaredResumeSkills, detectDeterministicInstructionConflicts, detectPolicyBypassReasons, experienceKeywords, requestedCertificationIdentifiers, requestedResumeDesignation, requestedSummaryKeywords, resumeOmissions } from "../resume_instructions";
 import { parseResumeDeterministically } from "../resume_parser";
 import { validateATSResumeText, verifyResumeInstructions } from "../resume_pdf_validation";
@@ -109,7 +110,9 @@ describe("job-specific resume instructions", () => {
     expect(section(latex, "Certifications")).toContain("Certified Pega System Architect (CSA)");
     expect(section(latex, "Certifications")).toContain("Certified Pega Senior System Architect (CSSA)");
     expect(section(latex, "Certifications")).not.toContain("Certified Kubernetes Administrator");
-    expect(verifyResumeInstructions(latex, fullTailoringRequest).every(check => check.status === "verified")).toBe(true);
+    const checks = verifyResumeInstructions(latex, fullTailoringRequest);
+    expect(checks.filter(check => !check.instruction.endsWith("in a Work Experience bullet")).every(check => check.status === "verified")).toBe(true);
+    expect(checks).toContainEqual({ instruction: "Show PostgreSQL in a Work Experience bullet", status: "needs_review" });
   });
 
   test("keeps a project instruction out of Certifications and rejects a model-echoed prompt fragment", () => {
@@ -510,7 +513,11 @@ describe("job-specific resume instructions", () => {
       declaredSkills: ["PostgreSQL", "Agile", "API", "API Gateway", "AWS Bedrock"],
       unplacedExperienceKeywords: ["PostgreSQL", "api", "api-gateway", "aws-bedrock"],
     });
-    expect(service.getLastTailorReport()?.instructionChecks?.every(check => check.status === "verified")).toBe(true);
+    const checks = service.getLastTailorReport()?.instructionChecks || [];
+    expect(checks.filter(check => check.status === "needs_review").map(check => check.instruction)).toEqual([
+      "Show PostgreSQL in a Work Experience bullet", "Show api in a Work Experience bullet",
+      "Show api-gateway in a Work Experience bullet", "Show aws-bedrock in a Work Experience bullet",
+    ]);
     const analysis = analyzeTailoredResume(latex, target, candidate);
     expect(analysis.matchedKeywords).toContain("PostgreSQL");
     expect(analysis.gapKeywords).toContain("Terraform");
@@ -934,7 +941,10 @@ describe("job-specific resume instructions", () => {
       const text = await extractPdfText(readFileSync(join(dir, "cv.pdf")));
       expect(text).toContain("AWS Bedrock");
       expect(text).not.toMatch(/\bCKA\b|Certified Kubernetes Administrator/);
-      expect(validateATSResumeText(text, cv, profile, declaredWorkRequest).status).toBe("passed");
+      expect(validateATSResumeText(text, cv, profile, declaredWorkRequest)).toMatchObject({
+        status: "warning",
+        instructionChecks: expect.arrayContaining([{ instruction: "Show aws-bedrock in a Work Experience bullet", status: "needs_review" }]),
+      });
       const missing = text.replace(/(Technical Skills[\s\S]*?)AWS Bedrock/, "$1");
       expect(validateATSResumeText(missing, cv, profile, declaredWorkRequest).instructionChecks).toContainEqual({
         instruction: "List declared skills in Technical Skills: PostgreSQL, Agile, API, API Gateway, AWS Bedrock", status: "needs_review",
@@ -1073,6 +1083,14 @@ test("saves posting and profile instructions before tailoring and retains them a
     expect(first.cvPath).not.toBe(second.cvPath);
     expect(section(first.cvContent, "Summary")).toContain("\\resumeItem{");
     expect(second.cvContent).not.toContain("\\section{Certifications}");
+    expect(first.cv_quality).toMatchObject({
+      documentHash: resumeQualityHash(first.cvContent),
+      instructions: expect.arrayContaining([{ instruction: "Format Summary as bullet points", status: "verified" }]),
+    });
+    const fetchedCv = await (await fetch(`${origin}/api/document?path=${encodeURIComponent(first.cvPath)}&qualityHash=1`)).json();
+    expect(fetchedCv.documentHash).toBe(first.cv_quality.documentHash);
+    expect((await jobs()).find(item => item.id === "first").cv_quality).toEqual(first.cv_quality);
+    expect((await jobs(secondProfile.id)).find(item => item.id === "first").cv_quality).toBeUndefined();
     expect((await save("first", "")).ok).toBe(true);
     const cleared = await (await draft("first")).json();
     expect(cleared.user_instructions).toBe("");
@@ -1100,11 +1118,14 @@ test("saves posting and profile instructions before tailoring and retains them a
     expect(german.cvEnglishPath).toEndWith("_en.tex");
     expect(german.cvPath).not.toBe(firstScenario.cvPath);
     expect(readFileSync(join(root, german.cvEnglishPath), "utf8")).toContain("\\section{Summary}");
+    expect(german.cv_quality.documentHash).toBe(resumeQualityHash(german.cvContent));
+    expect(german.cv_english_quality.documentHash).toBe(resumeQualityHash(readFileSync(join(root, german.cvEnglishPath), "utf8")));
 
     await stopServer();
     origin = await startServer();
     expect((await jobs(secondProfile.id)).find(item => item.id === "scenario_a")).toMatchObject({
       status: "ignored", resume_language: "de", cv_file: german.cvPath, cv_english_file: german.cvEnglishPath, cover_file: "",
+      cv_quality: german.cv_quality, cv_english_quality: german.cv_english_quality,
     });
     const imported = await (await post("/api/profiles/import-resume", {
       targetProfileId: secondProfile.id,

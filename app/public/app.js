@@ -87,6 +87,7 @@ let allProfiles = [];
 let activeProfile = null;
 let selectedResumeFile = null;
 let pendingModalProfileData = null;
+let profileReferenceDraft = { files: [], reading: false };
 let profileAutofillRequest = 0;
 
 // AI Config State
@@ -894,6 +895,13 @@ function setupEventListeners() {
   btnCloseProfileModal.addEventListener("click", () => profileModal.style.display = "none");
   btnCancelProfileModal.addEventListener("click", () => profileModal.style.display = "none");
   profileForm.addEventListener("submit", handleSaveProfileForm);
+  const referenceFiles = document.getElementById("profileReferenceFiles");
+  document.getElementById("btnAddProfileReferences").addEventListener("click", () => referenceFiles.click());
+  referenceFiles.addEventListener("change", () => {
+    const files = Array.from(referenceFiles.files);
+    referenceFiles.value = "";
+    void addProfileReferenceFiles(files);
+  });
   document.querySelectorAll("[data-add-profile-record]").forEach(button => {
     button.addEventListener("click", () => addProfileEditorRecord(button.dataset.addProfileRecord));
   });
@@ -1808,10 +1816,81 @@ function readProfileEditorRecords(kind) {
   }).filter(record => Object.values(record).some(value => Array.isArray(value) ? value.length : Boolean(value)));
 }
 
+function renderProfileReferenceFiles() {
+  const list = document.getElementById("profileReferenceList");
+  list.replaceChildren();
+  for (const file of profileReferenceDraft.files) {
+    const row = document.createElement("li");
+    const name = document.createElement("span");
+    name.textContent = file.fileName;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "btn-secondary";
+    remove.textContent = "Remove";
+    remove.setAttribute("aria-label", `Remove ${file.fileName}`);
+    remove.addEventListener("click", () => {
+      profileReferenceDraft.files = profileReferenceDraft.files.filter(item => item.id !== file.id);
+      renderProfileReferenceFiles();
+      document.getElementById("profileReferenceStatus").textContent = "Save the profile to apply this change.";
+    });
+    row.append(name, remove);
+    list.append(row);
+  }
+}
+
+async function addProfileReferenceFiles(files) {
+  const draft = profileReferenceDraft;
+  if (!files.length || draft.reading) return;
+  draft.reading = true;
+  const status = document.getElementById("profileReferenceStatus");
+  const addButton = document.getElementById("btnAddProfileReferences");
+  const saveButton = document.getElementById("btnSaveProfile");
+  addButton.disabled = saveButton.disabled = true;
+  status.textContent = "Reading files…";
+  const messages = [];
+  let added = 0;
+  try {
+    for (const file of files) {
+      if (draft !== profileReferenceDraft || profileModal.style.display === "none") return;
+      if (draft.files.length >= 20) {
+        messages.push("A profile can have up to 20 reference files.");
+        break;
+      }
+      const data = new FormData();
+      data.append("file", file);
+      try {
+        const response = await fetch("/api/profiles/reference-document", { method: "POST", body: data });
+        const result = await response.json();
+        if (!response.ok || !result.success) throw new Error(result.error || "The file could not be read.");
+        if (draft.files.some(item => item.id === result.document.id)) {
+          messages.push(`${file.name} is already in the list.`);
+        } else {
+          draft.files.push(result.document);
+          added++;
+        }
+      } catch (error) {
+        messages.push(`${file.name}. ${error.message}`);
+      }
+    }
+  } finally {
+    draft.reading = false;
+    if (draft === profileReferenceDraft) {
+      addButton.disabled = saveButton.disabled = false;
+      renderProfileReferenceFiles();
+      status.textContent = [...(added ? ["Save the profile to keep the added files."] : []), ...messages].join(" ");
+    }
+  }
+}
+
 function openProfileModal(profileToEdit) {
   profileAutofillRequest++;
   resetProfileAutofillButton();
   pendingModalProfileData = null;
+  profileReferenceDraft = { files: [...(profileToEdit?.referenceDocuments || [])], reading: false };
+  document.getElementById("btnAddProfileReferences").disabled = false;
+  document.getElementById("btnSaveProfile").disabled = false;
+  document.getElementById("profileReferenceStatus").textContent = "";
+  renderProfileReferenceFiles();
   const statusEl = document.getElementById("profileModalAutofillStatus");
   if (statusEl) {
     statusEl.style.display = "none";
@@ -1889,6 +1968,7 @@ function openProfileModal(profileToEdit) {
 
 async function handleSaveProfileForm(e) {
   e.preventDefault();
+  if (profileReferenceDraft.reading) return;
   const id = document.getElementById("formProfileId").value;
   const name = document.getElementById("formName").value.trim();
   const headline = document.getElementById("formHeadline").value.trim();
@@ -1979,6 +2059,7 @@ async function handleSaveProfileForm(e) {
     projects,
     latexBackbone: existing?.latexBackbone || pendingModalProfileData?.latexBackbone,
     sourceResume: pendingModalProfileData?.sourceResume || existing?.sourceResume,
+    referenceDocuments: profileReferenceDraft.files,
     summary: document.getElementById("formSummary").value.trim(),
     spokenLanguages: document.getElementById("formSpokenLanguages").value.split(",").map(item => item.trim()).filter(Boolean),
   };
@@ -2229,6 +2310,8 @@ async function runScenarioPrompt() {
           baseline_score: data.baseline_score ?? savedJob.baseline_score,
           base_cv_score: data.base_cv_score ?? savedJob.base_cv_score,
           ats_score_check: data.ats_score_check,
+          cv_quality: data.cv_quality ?? savedJob.cv_quality,
+          cv_english_quality: data.cv_english_quality ?? savedJob.cv_english_quality,
           tailor_report: data.tailorReport ?? savedJob.tailor_report,
           is_deep_tailored: data.is_deep_tailored ?? savedJob.is_deep_tailored,
           ignored: data.status === undefined ? savedJob.ignored : data.status === "ignored",
@@ -4881,6 +4964,25 @@ function setupLatexEditor(containerId, type, docPath, initialCode, onSaved) {
   });
 }
 
+function renderResumeQuality(quality) {
+  if (!quality) return "";
+  const needsReview = quality.status === "needs_review";
+  const verified = (quality.instructions || []).filter(check => check.status === "verified");
+  const issues = quality.issues || [];
+  return `
+    <details class="resume-quality-report">
+      <summary>
+        <span class="meta-pill ${needsReview ? "status-needs-review" : "status-tailored"}">CV quality · ${needsReview ? "Needs review" : "Ready"}</span>
+        ${issues.length ? `<span>${issues.length} ${issues.length === 1 ? "item" : "items"}</span>` : ""}
+      </summary>
+      ${quality.repaired ? "<p>Checked again after an AI repair.</p>" : ""}
+      ${issues.length ? `<ul>${issues.map(issue => `<li>${escapeHtml(issue.message)}</li>`).join("")}</ul>` : "<p>The draft passed the automated content and format checks.</p>"}
+      ${verified.length ? `<p>Verified instructions</p><ul>${verified.map(check => `<li>${escapeHtml(check.instruction)}</li>`).join("")}</ul>` : ""}
+      <p>PDF text checks run when you export.</p>
+    </details>
+  `;
+}
+
 async function renderCVTab() {
   const targetJob = selectedJob;
   if (!targetJob || currentTab !== "tab-cv") return;
@@ -4930,11 +5032,13 @@ async function renderCVTab() {
   `;
 
   let texCode = "";
+  let quality = english ? targetJob.cv_english_quality : targetJob.cv_quality;
   try {
-    const res = await fetch(`/api/document?path=${encodeURIComponent(cvPath)}&_t=${Date.now()}`, { cache: "no-store" });
+    const res = await fetch(`/api/document?path=${encodeURIComponent(cvPath)}${quality ? "&qualityHash=1" : ""}&_t=${Date.now()}`, { cache: "no-store" });
     if (res.ok) {
       const data = await res.json();
       texCode = data.content || "";
+      if (quality?.documentHash !== data.documentHash) quality = undefined;
     }
   } catch (e) {
     console.error(e);
@@ -4988,6 +5092,7 @@ async function renderCVTab() {
         <button class="btn-secondary btn-action" id="btnOpenOverleaf">Overleaf ↗</button>
       </div>
     </div>
+    <div id="cvQuality">${renderResumeQuality(quality)}</div>
     <div id="cvContainer" style="max-width: 820px; margin: 0 auto;"></div>
   `;
 
@@ -5025,6 +5130,7 @@ async function renderCVTab() {
 
   if (currentCVViewMode === "code") {
     setupLatexEditor("cvContainer", "cv", cvPath, texCode, (saved) => {
+      if (saved !== texCode) document.getElementById("cvQuality")?.replaceChildren();
       texCode = saved;
     });
     return;
@@ -5261,6 +5367,7 @@ function renderDetailsTab() {
                   ${r.summarySource ? `<span>Summary ${r.summarySource === "ai" ? "written with AI" : "from the local engine"}</span>` : ""}
                   ${r.deepTailored && r.bulletsPreservedCount !== undefined ? `<span>${r.bulletsUpdatedCount} work bullets rewritten with AI${r.bulletsPreservedCount ? ` · ${r.bulletsPreservedCount} kept from source after fallback` : ""}</span>` : ""}
                   ${r.bulletsAddedCount ? `<span>${r.bulletsAddedCount} evidence-checked work ${r.bulletsAddedCount === 1 ? "bullet" : "bullets"} added</span>` : ""}
+                  ${r.removedUnsupportedTerms?.length ? `<span>Removed unsupported terms from the draft. ${r.removedUnsupportedTerms.map(escapeHtml).join(", ")}</span>` : ""}
                   ${r.designation ? `
                     <span class="meta-pill" style="font-size: 11px; padding: 3px 8px; background: rgba(59, 130, 246, 0.15); border-color: rgba(59, 130, 246, 0.35); color: #60a5fa;" title="AI-synthesized humanly believable title for CV">
                       Title ${escapeHtml(r.designation)}
@@ -6255,6 +6362,8 @@ async function tailorCurrentJob(force = true, isDeepTailor = false, bypassPolicy
         base_cv_score: data.base_cv_score,
         tailored_score: data.tailored_score,
         ats_score_check: data.ats_score_check,
+        cv_quality: data.cv_quality,
+        cv_english_quality: data.cv_english_quality,
         is_deep_tailored: data.is_deep_tailored ?? isDeepTailor,
         tailor_report: data.tailorReport,
         analysis: data.analysis || job.analysis,
@@ -6284,7 +6393,9 @@ async function tailorCurrentJob(force = true, isDeepTailor = false, bypassPolicy
       }
       const unplaced = r?.unplacedExperienceKeywords || [];
       const review = r?.instructionChecks?.find(check => check.status === "needs_review");
-      showToast(data.ats_score_check?.outcome === "kept_base"
+      showToast(data.cv_quality?.status === "needs_review"
+        ? "CV saved for review. Open CV quality to see the checks."
+        : data.ats_score_check?.outcome === "kept_base"
         ? `The rewrite scored lower. Kept the base CV at ${data.base_cv_score}%.`
         : r?.deepRewriteStatus === "fallback" ? r.engineNotice : review ? `Review this instruction in the draft: ${review.instruction}.`
         : unplaced.length ? `${r?.declaredSkills?.length ? "Included your declared skills. " : ""}No existing work task supported: ${unplaced.join(", ")}.` : toastMsg);

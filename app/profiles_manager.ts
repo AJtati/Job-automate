@@ -3,6 +3,7 @@ import { join, resolve } from "path";
 import { createLatexBackbone } from "./resume_engine";
 import { detectCandidateCountry } from "./job_sources";
 import { sanitizeAndCategorizeSkills, detectProfessionDomain, calculateTotalYearsExperience } from "./taxonomy";
+import type { ProfileReferenceDocument } from "./profile_references";
 
 export interface WorkExperience {
   company: string;
@@ -94,6 +95,7 @@ export interface CandidateProfile {
     text: string;
     originalLatex?: string;
   };
+  referenceDocuments?: ProfileReferenceDocument[];
   latexBackbone?: string;
   profileVersion?: number;
   tracker?: Record<string, {
@@ -368,7 +370,7 @@ export class ProfilesManager {
       const resumeFields: Array<keyof CandidateProfile> = [
         "name", "headline", "summary", "email", "phone", "location", "postcode", "country", "linkedin", "github", "portfolio",
         "headerPreferences", "skills", "experience", "projects", "education", "certifications", "spokenLanguages", "globalResumeInstructions",
-        "latexBackbone", "sourceResume", "preferredLanguage", "targetRoles",
+        "latexBackbone", "sourceResume", "referenceDocuments", "preferredLanguage", "targetRoles",
       ];
       const resumeContentChanged = resumeFields.some(field => JSON.stringify(existing[field] ?? null) !== JSON.stringify(profile[field] ?? null));
       if (resumeContentChanged) profile.profileVersion = Math.max(existing.profileVersion || 1, profile.profileVersion || 1) + 1;
