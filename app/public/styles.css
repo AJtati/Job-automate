@@ -500,6 +500,10 @@ html[data-platform="windows"] .titlebar input {
   flex-shrink: 0;
 }
 
+.feed-count-pill:empty {
+  display: none;
+}
+
 .feed-sort-wrapper {
   display: flex;
   align-items: center;
@@ -697,6 +701,23 @@ html[data-platform="windows"] .titlebar input {
   gap: 8px;
 }
 
+.job-feed-message {
+  padding: 40px 10px;
+  color: var(--text-tertiary);
+  font-size: 13px;
+  text-align: center;
+}
+
+.feed-load-more {
+  flex: 0 0 auto;
+  align-self: center;
+  margin: 0 10px 10px;
+}
+
+.feed-load-more[hidden] {
+  display: none;
+}
+
 .job-card {
   background: var(--bg-card);
   border: 1px solid var(--border-subtle);
@@ -705,20 +726,6 @@ html[data-platform="windows"] .titlebar input {
   cursor: pointer;
   transition: transform 160ms var(--ease-out), background-color 160ms var(--ease-out), border-color 160ms var(--ease-out), box-shadow 160ms var(--ease-out);
   position: relative;
-  will-change: transform;
-  animation: cardEnter 200ms var(--ease-out) both;
-  animation-delay: calc(var(--i, 0) * 20ms);
-}
-
-@keyframes cardEnter {
-  from {
-    opacity: 0;
-    transform: translateY(6px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
 }
 
 @media (hover: hover) and (pointer: fine) {

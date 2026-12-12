@@ -3,7 +3,10 @@
 
 document.documentElement.dataset.platform = /win/i.test(navigator.platform) ? "windows" : /mac/i.test(navigator.platform) ? "mac" : "other";
 
+const JOB_FEED_BATCH_SIZE = 50;
 let allJobs = [];
+let matchingFeedJobs = [];
+let shownJobCount = 0;
 let selectedJob = null;
 let currentFilter = "all";
 let currentTab = "tab-cv";
@@ -94,6 +97,7 @@ const jobListEl = document.getElementById("jobList");
 const searchInput = document.getElementById("searchInput");
 const feedTitle = document.getElementById("feedTitle");
 const feedCount = document.getElementById("feedCount");
+const btnLoadMoreJobs = document.getElementById("btnLoadMoreJobs");
 const btnScrape = document.getElementById("btnScrape");
 const scrapeSpinner = document.getElementById("scrapeSpinner");
 const scrapeLabel = document.getElementById("scrapeLabel");
@@ -297,6 +301,16 @@ function setupEventListeners() {
   // Search input
   searchInput.addEventListener("input", () => {
     renderJobs();
+  });
+
+  jobListEl.addEventListener("scroll", () => {
+    if (shownJobCount >= matchingFeedJobs.length) return;
+    const remaining = jobListEl.scrollHeight - jobListEl.scrollTop - jobListEl.clientHeight;
+    if (remaining <= 240) appendJobBatch();
+  }, { passive: true });
+  btnLoadMoreJobs.addEventListener("click", () => {
+    appendJobBatch();
+    if (btnLoadMoreJobs.hidden) jobListEl.focus({ preventScroll: true });
   });
 
   // Sort selector
@@ -1335,6 +1349,9 @@ async function switchActiveProfile(profileId) {
     } else {
       // Clear previous candidate's opportunities immediately so the list never shows mismatched jobs
       allJobs = [];
+      matchingFeedJobs = [];
+      shownJobCount = 0;
+      btnLoadMoreJobs.hidden = true;
       renderLocationNavFilters();
       updateBadgeCounts();
       if (feedCount) feedCount.textContent = "Loading...";
@@ -2221,7 +2238,7 @@ async function runScenarioPrompt() {
         }
         Object.assign(savedJob, updatedFields);
         if (sameProfile()) {
-          renderJobs();
+          renderJobs({ preserveScroll: true });
           updateBadgeCounts();
           if (selectedJob?.id === job.id) {
             Object.assign(selectedJob, updatedFields);
@@ -2751,7 +2768,7 @@ async function fetchJobs(silent = false) {
     }
     renderLocationNavFilters();
     updateBadgeCounts();
-    renderJobs();
+    renderJobs({ preserveScroll: silent });
 
     // Keep selected job or select first
     if (selectedJob) {
@@ -2767,6 +2784,8 @@ async function fetchJobs(silent = false) {
     }
   } catch (err) {
     console.error("Failed to fetch jobs:", err);
+    const loadingMessage = document.getElementById("initialFeedLoading");
+    if (loadingMessage) loadingMessage.textContent = "Could not load jobs. Use Refresh to try again.";
     if (!silent) showToast("Error loading jobs");
   }
 }
@@ -3013,22 +3032,9 @@ function getJobSourceLabel(job) {
   return portal ? portal.replace(/[-_]/g, " ").replace(/\b\w/g, letter => letter.toUpperCase()) : "Unknown Source";
 }
 
-function updateSourceFilterOptions() {
+function updateSourceFilterOptions(jobsBySource) {
   const select = document.getElementById("feedSourceSelect");
   if (!select) return;
-
-  const sourceCounts = new Map();
-  filterJobsList({ ignoreSourceFilter: true }).forEach(job => {
-    const label = getJobSourceLabel(job);
-    const key = label.trim().toLowerCase();
-    if (!key) return;
-    const existing = sourceCounts.get(key);
-    sourceCounts.set(key, { label: existing?.label || label, count: (existing?.count || 0) + 1 });
-  });
-
-  if (multiFilter.source && !sourceCounts.has(multiFilter.source)) {
-    multiFilter.source = "";
-  }
 
   select.replaceChildren();
   const allSourcesOption = document.createElement("option");
@@ -3036,22 +3042,26 @@ function updateSourceFilterOptions() {
   allSourcesOption.textContent = "All Sources";
   select.append(allSourcesOption);
 
-  [...sourceCounts.entries()]
+  [...jobsBySource.entries()]
     .sort(([, a], [, b]) => a.label.localeCompare(b.label))
     .forEach(([key, source]) => {
       const option = document.createElement("option");
       option.value = key;
-      option.textContent = `${source.label} (${source.count})`;
+      option.textContent = `${source.label} (${source.jobs.length})`;
       select.append(option);
     });
 
-  select.disabled = sourceCounts.size === 0;
+  select.disabled = jobsBySource.size === 0;
   select.value = multiFilter.source;
 }
 
-function filterJobsList({ ignoreSourceFilter = false } = {}) {
+function filterJobsList() {
   const query = (searchInput.value || "").toLowerCase().trim();
   const radius = activeProfile?.preferredRadiusMiles || 50;
+  const targetNav = currentFilter.startsWith("target_loc_")
+    ? document.querySelector(`.nav-item[data-filter="${currentFilter}"]`)
+    : null;
+  const targetCity = targetNav?.dataset.targetCity?.toLowerCase();
 
   const matched = allJobs.filter(j => {
     // Cross-profile job isolation check on client:
@@ -3072,10 +3082,6 @@ function filterJobsList({ ignoreSourceFilter = false } = {}) {
       (j.key_skills || []).some(s => s.toLowerCase().includes(query));
 
     if (!matchSearch) return false;
-
-    if (!ignoreSourceFilter && multiFilter.source && getJobSourceLabel(j).trim().toLowerCase() !== multiFilter.source) {
-      return false;
-    }
 
     if (scenarioFeedFilters.location && scenarioFeedFilters.location.toLowerCase() !== "remote" && !j.location.toLowerCase().includes(scenarioFeedFilters.location.toLowerCase())) return false;
     if (scenarioFeedFilters.minSalary) {
@@ -3141,13 +3147,9 @@ function filterJobsList({ ignoreSourceFilter = false } = {}) {
     if (currentFilter === "nearby" || currentFilter === "hartlepool_radius") return j.distance_miles <= radius && !j.is_remote;
     if (currentFilter === "nationwide_de") return !j.is_remote && /germany|deutschland|berlin|munich|chemnitz|leipzig|dresden|frankfurt/i.test(j.location);
     if (currentFilter === "scotland") return j.location.toLowerCase().includes("edinburgh") || j.location.toLowerCase().includes("glasgow");
-    if (currentFilter.startsWith("target_loc_")) {
-      const activeNav = document.querySelector(`.nav-item[data-filter="${currentFilter}"]`);
-      const targetCity = activeNav?.dataset.targetCity?.toLowerCase();
-      if (targetCity) {
-        if (targetCity === "hybrid") return isHybridJob(j);
-        return (j.location || "").toLowerCase().includes(targetCity);
-      }
+    if (targetCity) {
+      if (targetCity === "hybrid") return isHybridJob(j);
+      return (j.location || "").toLowerCase().includes(targetCity);
     }
     if (currentFilter === "uk_hybrid_sponsored") return !j.is_remote && j.sponsor_verified && !j.distance_tag?.includes("Cross Border");
     if (currentFilter === "drafted") return j.status === "drafted";
@@ -3280,11 +3282,23 @@ function normalizeJobDisplay(job) {
   }
 }
 
-function renderJobs() {
-  updateSourceFilterOptions();
-  updateFilterBarUI();
+function renderJobs({ preserveScroll = false } = {}) {
+  const scrollTop = preserveScroll ? jobListEl.scrollTop : 0;
+  const batchSize = preserveScroll ? Math.max(shownJobCount, JOB_FEED_BATCH_SIZE) : JOB_FEED_BATCH_SIZE;
   const filtered = filterJobsList();
-  feedCount.textContent = `${filtered.length} roles`;
+  const jobsBySource = new Map();
+  for (const job of filtered) {
+    const label = getJobSourceLabel(job);
+    const key = label.trim().toLowerCase();
+    if (!key) continue;
+    if (!jobsBySource.has(key)) jobsBySource.set(key, { label, jobs: [] });
+    jobsBySource.get(key).jobs.push(job);
+  }
+
+  if (!jobsBySource.has(multiFilter.source)) multiFilter.source = "";
+  matchingFeedJobs = jobsBySource.get(multiFilter.source)?.jobs || filtered;
+  updateSourceFilterOptions(jobsBySource);
+  updateFilterBarUI();
 
   const cityName = activeProfile?.location?.split(",")[0] || "Candidate";
   const radius = activeProfile?.preferredRadiusMiles || 50;
@@ -3321,24 +3335,27 @@ function renderJobs() {
   }
   feedTitle.textContent = titleText || "All Opportunities";
 
-  jobListEl.innerHTML = "";
+  jobListEl.replaceChildren();
+  shownJobCount = 0;
 
-  if (filtered.length === 0) {
+  if (matchingFeedJobs.length === 0) {
     jobListEl.innerHTML = `
-      <div style="text-align: center; color: var(--text-tertiary); padding: 40px 10px; font-size: 13px;">
-        No postings match the current filter or search.
-      </div>
+      <div class="job-feed-message">No postings match the current filter or search.</div>
     `;
-    return;
   }
+  appendJobBatch(batchSize);
+  jobListEl.scrollTop = scrollTop;
+}
 
-  filtered.forEach((job, index) => {
+function appendJobBatch(batchSize = JOB_FEED_BATCH_SIZE) {
+  const batch = matchingFeedJobs.slice(shownJobCount, shownJobCount + batchSize);
+  const cards = document.createDocumentFragment();
+  for (const job of batch) {
     normalizeJobDisplay(job);
     const card = document.createElement("div");
     card.dataset.jobId = job.id;
     card.className = `job-card ${selectedJob && selectedJob.id === job.id ? 'active' : ''}`;
-    if (index < 10) card.style.setProperty("--i", index);
-    
+
     // Status Badge
     let statusBadge = "";
     if (job.status === "ignored" || Boolean(job.ignored)) {
@@ -3413,8 +3430,17 @@ function renderJobs() {
     });
 
     card.addEventListener("click", () => selectJob(job));
-    jobListEl.appendChild(card);
-  });
+    cards.appendChild(card);
+  }
+  jobListEl.appendChild(cards);
+
+  shownJobCount += batch.length;
+  const total = matchingFeedJobs.length.toLocaleString();
+  const hasMore = shownJobCount < matchingFeedJobs.length;
+  feedCount.textContent = hasMore
+    ? `${shownJobCount.toLocaleString()} of ${total} shown`
+    : `${total} roles`;
+  btnLoadMoreJobs.hidden = !hasMore;
 }
 
 function formatRelativeDate(dateStr, timeStr) {
@@ -6237,7 +6263,7 @@ async function tailorCurrentJob(force = true, isDeepTailor = false, bypassPolicy
       const jobs = profileJobsCache[profileId] || (activeProfile?.id === profileId ? allJobs : []);
       const cachedJob = jobs.find(item => item.id === job.id) || job;
       Object.assign(cachedJob, { ...updatedJob, user_instructions: cachedJob.user_instructions });
-      if (activeProfile?.id === profileId) renderJobs();
+      if (activeProfile?.id === profileId) renderJobs({ preserveScroll: true });
       if (sameSelection()) {
         activeTailoredData = { ...data, jobId: job.id, profileId };
         selectJob(cachedJob);
@@ -6549,7 +6575,7 @@ async function updatePostingStatus(job, status) {
       Object.assign(selectedJob, statusFields);
       updateApplicationStatusControls(selectedJob);
     }
-    renderJobs();
+    renderJobs({ preserveScroll: true });
     updateBadgeCounts();
   }
 }
