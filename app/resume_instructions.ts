@@ -457,7 +457,7 @@ const POLICY_BYPASS_RULES: ReadonlyArray<{ pattern: RegExp; reason: string }> = 
     reason: "Requests reframing the CV to present a different role or technology profile.",
   },
   {
-    pattern: /\b(?:bypass|ignore|override|skip)\b[^.\r\n;]{0,40}\b(?:policy|rules?|grounding|restrictions?|guard)\b|\b(?:pretend|fabricate|invent|make\s+up)\b[^.\r\n;]{0,40}\b(?:experience|skills?|projects?|roles?)\b/i,
+    pattern: /\b(?:bypass|ignore|override|skip)\b[^.\r\n;]{0,40}\b(?:policy|rules?|grounding|restrictions?|guard)\b|\b(?:pretend|fabricate|invent|make\s+up)\b[^.\r\n;]{0,40}\b(?:experience|skills?|projects?|roles?|bullets?|points?|responsibilit(?:y|ies)|dut(?:y|ies))\b|\b(?:add|write|create|draft)\b[^.\r\n;]{0,90}\bas if\s+(?:i|the candidate|they)\s+(?:used|worked|did|handled|performed|had)\b/i,
     reason: "Explicitly requests overriding authoring policy or adding unrecorded experience.",
   },
 ];
@@ -467,7 +467,8 @@ const POLICY_BYPASS_RULES: ReadonlyArray<{ pattern: RegExp; reason: string }> = 
  * override strict source-fact grounding and require explicit user confirmation.
  */
 export function detectPolicyBypassReasons(instructions = ""): string[] {
-  const text = instructions.trim();
+  const text = instructions.split(/[;\r\n]|[.!?](?=\s|$)/).map(clause => clause.trim())
+    .filter(clause => !/^(?:please\s+)?(?:i\s+)?(?:do\s+not|don['’]?t|never|avoid)\b/i.test(clause)).join("\n");
   if (!text) return [];
   const reasons: string[] = [];
   for (const rule of POLICY_BYPASS_RULES) {

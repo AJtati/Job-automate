@@ -23,9 +23,11 @@ export type ResumeQualityContext = {
   profile: CandidateProfile;
   instructions?: string;
   bypassPolicy?: boolean;
+  reviewJobSkillsInWork?: boolean;
 };
 
 const cliche = /\b(?:proven track record|mission-critical|seamlessly executed|cutting-edge|played a pivotal role|best-in-class|results-driven)\b/i;
+const stockProse = /\b(?:strong background in|modern (?:[\p{L}-]+ ){0,4}operating model|operational visibility)\b|\b(?:supporting|improving|strengthening|enhancing)\s+(?:consistent delivery|deployment consistency|operational control|repeatable (?:platform )?delivery)\b/iu;
 const promptText = /^(?:as an AI|here is (?:the|your|a) (?:draft|r[eé]sum[eé]|cv)|(?:candidate|system|user) instructions\s*:|add (?:the following|these) (?:skills?|projects?|certifications?)\s*:)/i;
 const metric = /[£€$]\s*\d+(?:[.,]\d+)*|\b\d+(?:[.,]\d+)*\s*%/g;
 const metricValues = (value: string) => (value.match(metric) || []).map(item => item.replace(/\s/g, ""));
@@ -43,12 +45,13 @@ export function evaluateResumeQuality(
   context: ResumeQualityContext,
   draftChecks: ResumeInstructionCheck[] = [],
 ): ResumeQualityReport {
-  const { profile, instructions, bypassPolicy } = context;
+  const { profile, instructions, bypassPolicy, reviewJobSkillsInWork } = context;
   const { body, sections } = readResumeSections(latex);
   const summary = sections.get("summary") || "";
   const work = sections.get("experience") || "";
   const projects = sections.get("projects") || "";
-  const skills = visibleLatexText(sections.get("skills") || "");
+  const skillGroups = /\\textbf\{(?:\\[{}]|[^{}])*\}\{:\s*/g;
+  const skills = visibleLatexText((sections.get("skills") || "").replace(skillGroups, "{"));
   const experienceEntries = resumeEntries(work, "resumeSubheading");
   const projectEntries = resumeEntries(projects, "resumeProjectHeading");
   const instructionChecks = verifyResumeInstructions(latex, instructions);
@@ -87,7 +90,7 @@ export function evaluateResumeQuality(
     const canonicalSkill = formatTechnologyName(term);
     const supported = found(sourceKey, names) || containsWorkSkill(wholeSource, canonicalSkill);
     if (!bypassPolicy && !supported) unsupported.push(term);
-    if (!bypassPolicy && supported && importance === "required" && found(skillKey, names) &&
+    if ((supported || bypassPolicy) && (reviewJobSkillsInWork || (!bypassPolicy && importance === "required")) && found(skillKey, names) &&
         !found(concreteWorkKey, names) && !containsWorkSkill(concreteWork, canonicalSkill)) {
       if (found(sourceWorkKey, names) || containsWorkSkill(sourceWork, canonicalSkill)) canRestore.push(term);
       else lacksContext.push(term);
@@ -95,7 +98,7 @@ export function evaluateResumeQuality(
   }
   if (unsupported.length) issue("evidence", `Check job terms with no matching source evidence: ${summarise(unsupported)}.`);
   if (canRestore.length) issue("job_match", `Show recorded work or project examples for: ${summarise(canRestore)}.`);
-  if (lacksContext.length) issue("job_match", `These required skills have no work or project example in the draft: ${summarise(lacksContext)}.`, false);
+  if (lacksContext.length) issue("job_match", `These ${reviewJobSkillsInWork ? "job" : "required"} skills have no work or project example in the draft: ${summarise(lacksContext)}.`, false);
 
   if (!/\\begin\{document\}/.test(latex) || !/\\end\{document\}/.test(latex) ||
       ![...sections.values()].some(text => /\p{L}/u.test(visibleLatexText(text).replace(/\\[A-Za-z]+/g, "")))) {
@@ -107,6 +110,12 @@ export function evaluateResumeQuality(
   if (lines.some(line => !isUsableResumeBullet(line))) issue("writing", "Remove placeholder text.");
   if (groups.some(group => new Set(group.map(atsKeywordKey)).size !== group.length)) issue("writing", "Remove repeated bullets within the same section or entry.");
   if (lines.some(line => cliche.test(line))) issue("writing", "Replace stock phrases with plain descriptions of the work.");
+  if (lines.some(line => stockProse.test(line))) issue("writing", "Replace generic descriptions and outcome phrases with the action and its documented result.");
+  const keepSemicolons = /\b(?:use|keep|retain|preserve)\s+(?:the\s+)?semicolons?\b/i.test(instructions || "");
+  const keepDashes = /\b(?:use|keep|retain|preserve)\s+(?:the\s+)?em[- ]dashes\b/i.test(instructions || "");
+  if (lines.some(line => (!keepSemicolons && /;\s*\p{L}/u.test(line)) || (!keepDashes && line.includes("—")))) {
+    issue("writing", "Use short sentences in place of semicolon chains and em-dash interruptions.");
+  }
   if (lines.some(line => promptText.test(line))) issue("writing", "Remove drafting instructions or preamble from the résumé.");
   if (lines.some(line => {
     const key = atsKeywordKey(line);

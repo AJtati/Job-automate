@@ -25,6 +25,7 @@ For each request, identify: (1) the requested action, (2) the target document an
 ## 3. Make the requested document edits
 
 - Put requested skills in the requested places. When the user says a skill reflects their work, write a natural day-to-day responsibility under the most relevant existing role and retain the skill in Technical Skills when requested. Do not leave it only in a keyword list.
+- If the user explicitly asks for an unrecorded responsibility and confirms the authoring exception, write the requested task in the relevant existing role. Keep the change within the request. Preserve unrelated employment facts and leave out unsupported results and credentials.
 - Use the user's direct statement that they have used a skill as their attestation to that skill. Use the CV's surrounding duties to choose a plausible task and contribution, and write it as natural work the candidate performed. Do not invent clients, project names, scale, metrics, results, ownership or implementation details the user did not provide. Do not weaken a direct user instruction simply because a skill is absent from the original taxonomy.
 - Add project descriptions under Projects, not Certifications or Work Experience. Preserve the supplied project names, tools and meaningful details, and edit them for clarity without copying instructions around them.
 - Add only credentials the user named or said they hold. Use a known full form when requested or useful, but do not invent an issuer, date or status. When asked to remove a credential or certification section, remove it from the rendered document and verify it is absent. Do not recreate it during tailoring.
@@ -43,12 +44,15 @@ For each request, identify: (1) the requested action, (2) the target document an
 - Use work and project references for specific tasks the candidate performed. Attribute each task to the employer or project named in its source and keep the documented contribution and outcome.
 - Keep base and tailored ATS comparisons on the same rubric. Retry or preserve the stronger valid CV when the model accidentally drops supported content. Never alter a score to hide a regression or count unsupported claims as a match.
 - Treat ATS coverage as a writing goal, not a reason to paste a keyword list. Use concise exact terms in Skills and natural evidence in relevant work or project bullets when the user requests that placement.
+- In a full CV rewrite, use work and project examples to show how each job-related skill was used. Use the Skills section to summarise those examples and follow any explicit instructions about which skills to list.
 
-## 5. Write like the candidate
+## 5. Humanizer writing pass
 
-- Use clear, direct British English and active verbs. Keep a human, varied rhythm. Remove clichés, filler, forced triads, textbook explanations, robotic wording and shallow “-ing” riders.
-- Keep the candidate's level of contribution accurate. Rephrase for relevance without turning support or evaluation into ownership, design or delivery.
-- Keep the selected language consistent across the document. Do not mix languages or silently change the selected edition.
+- Review the summary and each bullet for AI writing patterns before returning the CV. Use direct language and active verbs. Keep the candidate's own terminology and vary the sentence rhythm.
+- Start each bullet with the candidate's action and its object. Keep a documented result if it helps explain the work. Cut generic endings such as “supporting consistent delivery” or “improving operational visibility” when the sentence supplies no evidence for them.
+- Look for stock openings, prestige language, forced lists of three, repeated sentence structures and claims that sound like a job advertisement. Combine repeated points and give each remaining bullet a distinct task.
+- Use a full stop between independent statements. Avoid em dashes, overloaded semicolons and duplicate punctuation. Keep meaningful punctuation in product names, dates, versions and technical terms. Follow explicit format requests.
+- Keep the candidate's contribution accurate. Preserve the distinction between supporting, evaluating, building and leading. Keep the selected language consistent.
 
 ## 6. Preserve and verify the result
 
@@ -65,3 +69,4 @@ For each request, identify: (1) the requested action, (2) the target document an
 3. Draft the requested document in its complete structured form. Normal tailoring may keep closer to the source CV; Deep Tailor may rewrite more broadly. Both modes must carry out explicit user edits, respect user-selected formats and keep the exported text parseable.
 4. Check the structured draft and the rendered result against the plan. Verify section presence/order, exact requested keywords or their approved paraphrases, employer placement, requested summary style, metadata corrections, removals and absence of prompt fragments or duplicates.
 5. Repair failed checks and validate again. If output is truncated or the provider fails, retry or continue in a controlled second pass. If an instruction still cannot be completed, name that item and why; never present a partial result as complete.
+Every Job designation, should alteast have minimum of 7 bullet points of roles and responsibilities

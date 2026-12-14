@@ -13,8 +13,9 @@ export function uniqueResumeBullets(bullets: string[]): string[] {
   const unique = new Map<string, string>();
   for (const bullet of bullets) {
     if (!isUsableResumeBullet(bullet)) continue;
-    const key = bullet.trim().toLowerCase().replace(/\s+/g, " ").replace(/[.!?]+$/, "");
-    if (!unique.has(key)) unique.set(key, bullet.trim());
+    const text = bullet.trim().replace(/^(?:[•●▪]+\s*)+/u, "").replace(/([.!?])\1+$/, "$1");
+    const key = text.toLowerCase().replace(/\s+/g, " ").replace(/[.!?]+$/, "");
+    if (!unique.has(key)) unique.set(key, text);
   }
   return [...unique.values()];
 }

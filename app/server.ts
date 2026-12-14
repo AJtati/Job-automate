@@ -1,12 +1,12 @@
 import { serve } from "bun";
-import { readFileSync, writeFileSync, renameSync, existsSync, mkdtempSync, rmSync, mkdirSync, copyFileSync, cpSync, accessSync, constants } from "fs";
+import { readFileSync, writeFileSync, renameSync, existsSync, statSync, mkdtempSync, rmSync, mkdirSync, copyFileSync, cpSync, accessSync, constants } from "fs";
 import { join, resolve, relative, basename, dirname, isAbsolute } from "path";
 import { tmpdir, homedir } from "os";
 import { spawnSync } from "child_process";
 import { createHash } from "crypto";
 import { ProfilesManager, CandidateProfile, type ProfileScheduleConfig } from "./profiles_manager";
 import { AIService } from "./ai_service";
-import { analyzeApplication, clearAnalysisCache, type JobInput } from "./application_engine";
+import { analyzeApplication, clearAnalysisCache, type ApplicationAnalysis, type JobInput } from "./application_engine";
 import type { AtsKeyword } from "./ats_keywords";
 import { CvScoreRegression, generateScoreCheckedCv, makeCvComparison, type CvScoreCheck } from "./cv_scoring";
 import { resumeQualityHash, type ResumeQualityReport } from "./resume_quality";
@@ -848,6 +848,47 @@ function atsReviewKey(profile: CandidateProfile, target: JobInput): string {
 
 function currentAtsReview(profile: CandidateProfile, target: JobInput, saved?: AtsKeywordReview): AtsKeywordReview | undefined {
   return saved?.keywords?.length && saved.key === atsReviewKey(profile, target) ? saved : undefined;
+}
+
+type FeedScore = {
+  revision: string;
+  fit_score: number;
+  baseline_score: number;
+  base_cv_score: number | null;
+  tailored_score: number | null;
+  fit_verdict: ApplicationAnalysis["verdict"];
+  key_skills: string[];
+};
+
+const feedScoreCaches = new Map<string, { path: string; entries: Map<string, FeedScore>; dirty: boolean }>();
+
+function feedScoreCache(profileId: string) {
+  const current = feedScoreCaches.get(profileId);
+  if (current) return current;
+  const file = createHash("sha256").update(profileId).digest("hex");
+  const path = join(ROOT_DIR, "data", "feed-scores", `${file}.json`);
+  let entries = new Map<string, FeedScore>();
+  try {
+    entries = new Map(JSON.parse(readFileSync(path, "utf-8")));
+  } catch {
+    // Scores can be rebuilt from the job and profile records.
+  }
+  const cache = { path, entries, dirty: false };
+  feedScoreCaches.set(profileId, cache);
+  return cache;
+}
+
+function saveFeedScores(cache: ReturnType<typeof feedScoreCache>) {
+  if (!cache.dirty) return;
+  try {
+    mkdirSync(dirname(cache.path), { recursive: true });
+    const temp = `${cache.path}.${process.pid}.tmp`;
+    writeFileSync(temp, JSON.stringify([...cache.entries]));
+    renameSync(temp, cache.path);
+    cache.dirty = false;
+  } catch (error) {
+    console.warn("Could not save job feed scores:", error);
+  }
 }
 
 function cvQualityOptions(service: AIService, finish: (content: string) => string = content => content) {
@@ -2077,12 +2118,23 @@ serve({
     if (url.pathname === "/api/jobs" && req.method === "GET") {
       const seen = readSeenJobs();
       const instructions = readJobInstructions();
+      const jobId = url.searchParams.get("jobId");
+      const compact = !jobId && url.searchParams.get("view") === "feed";
+      const refreshScores = compact && url.searchParams.get("score") === "1";
+      if (refreshScores) server.timeout(req, 0);
       const targetProfileId = url.searchParams.get("profileId");
       const activeProfile = targetProfileId
         ? (profilesManager.getProfile(targetProfileId) || profilesManager.getActiveProfile())
         : profilesManager.getActiveProfile();
       const allProfiles = profilesManager.getAllProfiles();
       const tracker = readTracker(activeProfile);
+      const scoreCache = compact ? feedScoreCache(activeProfile.id) : undefined;
+      const profileRevision = compact || jobId
+        ? createHash("sha256").update(JSON.stringify([
+          APP_PROTOCOL_VERSION, 1, activeProfile.id, activeProfile.profileVersion, activeProfile.domain,
+          activeProfile.visaSponsorshipRequired, activeProfile.spokenLanguages, activeProfile.location,
+          activeProfile.targetLocations, activeProfile.targetRoles, activeProfile.preferredLanguage,
+        ])).digest("hex") : "";
 
       let seenMutated = repairInvalidExpiryMetadata(seen);
       const seenEntries = Object.entries(seen);
@@ -2094,9 +2146,12 @@ serve({
         urls.add(postingUrl(item.url) || id);
         postingUrlsByRole.set(key, urls);
       }
-      const jobsList = seenEntries
-        .filter(([id, item]: [string, any]) => isJobRelevantToProfile(item, activeProfile, id))
-        .map(([id, item]: [string, any], index: number) => {
+      const selected = jobId && Object.hasOwn(seen, jobId) ? seen[jobId] : undefined;
+      const selectedPosting = selected && selected.availability_status !== "expired" ? postingUrl(selected.url) : "";
+      const candidates = (jobId ? seenEntries.filter(([id, item]) => id === jobId ||
+        (selectedPosting && item.availability_status !== "expired" && postingUrl(item.url) === selectedPosting)) : seenEntries)
+        .filter(([id, item]: [string, any]) => isJobRelevantToProfile(item, activeProfile, id));
+      const buildJob = ([id, item]: [string, any], index: number) => {
           const origCompany = item.company;
           const origTitle = item.title;
           sanitizeJobMetadata(item);
@@ -2173,17 +2228,23 @@ serve({
           };
           const review = currentAtsReview(activeProfile, target, profileTailored?.ats_keyword_review);
           const baselineJob = review ? { ...target, atsKeywords: review.keywords } : target;
-          const analysis = analyzeApplication(activeProfile, baselineJob);
           const editions = applicationEditions(item, activeProfile.id, cvFile, coverFile);
-
-          const baselineScore = analysis.overallScore;
-          let baseCvScore: number | null = null;
-          let tailoredScore: number | null = null;
+          const cvPath = cvFile ? join(ROOT_DIR, cvFile) : "";
+          const cvStat = cvPath && profileRevision ? statSync(cvPath, { throwIfNoEntry: false }) : undefined;
+          const revision = profileRevision ? createHash("sha256").update(JSON.stringify([
+            profileRevision, baselineJob, editions.resume_language, cvFile, cvStat ? [cvStat.mtimeMs, cvStat.size] : null,
+          ])).digest("hex") : "";
+          const cached = scoreCache?.entries.get(id);
+          const knownScore = cached?.revision === revision ? cached : undefined;
+          const analysis = !compact || (refreshScores && !knownScore) ? analyzeApplication(activeProfile, baselineJob) : undefined;
+          const baselineScore = analysis?.overallScore ?? knownScore?.baseline_score ?? null;
+          let baseCvScore: number | null = knownScore?.base_cv_score ?? null;
+          let tailoredScore: number | null = knownScore?.tailored_score ?? null;
           let effectiveAnalysis = analysis;
 
-          if (cvFile && existsSync(join(ROOT_DIR, cvFile))) {
+          if (analysis && cvPath && (profileRevision ? cvStat : existsSync(cvPath))) {
             try {
-              const cvText = readFileSync(join(ROOT_DIR, cvFile), "utf-8");
+              const cvText = readFileSync(cvPath, "utf-8");
               const comparison = makeCvComparison(activeProfile, baselineJob, editions.resume_language, analysis);
               const tailoredAnalysis = comparison.score(cvText);
               baseCvScore = comparison.base.analysis.overallScore;
@@ -2192,6 +2253,17 @@ serve({
             } catch (err) {
               console.warn("Error calculating tailored ATS score for", cvFile, err);
             }
+          }
+          const fitScore = tailoredScore ?? baselineScore;
+          const fitVerdict = effectiveAnalysis?.verdict ?? knownScore?.fit_verdict;
+          const keySkills = item.key_skills || item.keySkills || knownScore?.key_skills ||
+            analysis?.requirements.filter(r => r.category === "technical").map(r => r.requirement) || [];
+          if (scoreCache && analysis && fitVerdict) {
+            scoreCache.entries.set(id, {
+              revision, fit_score: fitScore!, baseline_score: baselineScore!, base_cv_score: baseCvScore,
+              tailored_score: tailoredScore, fit_verdict: fitVerdict, key_skills: keySkills,
+            });
+            scoreCache.dirty = true;
           }
 
           const isImported = Boolean(
@@ -2232,16 +2304,18 @@ serve({
           first_seen: item.first_seen,
           first_seen_at: item.first_seen_at || null,
           seen_order: index,
-          fit_score: tailoredScore ?? analysis.overallScore,
+          fit_score: fitScore,
           baseline_score: baselineScore,
           base_cv_score: baseCvScore,
           tailored_score: tailoredScore,
-          fit_verdict: effectiveAnalysis.verdict,
-          analysis: effectiveAnalysis,
-          baseline_analysis: analysis,
-          summary: item.summary || fullJd.slice(0, 260),
-          full_jd: fullJd,
-          key_skills: item.key_skills || analysis.requirements.filter(r => r.category === "technical").map(r => r.requirement),
+          fit_verdict: fitVerdict,
+          analysis: compact ? undefined : effectiveAnalysis,
+          baseline_analysis: compact ? undefined : analysis,
+          summary: compact ? (item.summary || fullJd).slice(0, 260) : item.summary || fullJd.slice(0, 260),
+          full_jd: compact ? undefined : fullJd,
+          key_skills: keySkills,
+          details_pending: compact,
+          details_revision: revision,
           sponsor_verified: sponsor.verified,
           is_new_sponsor: sponsor.isNewSponsor,
           new_sponsor_date: sponsor.newSponsorDetails?.date || null,
@@ -2268,10 +2342,10 @@ serve({
           ...editions,
           user_instructions: instructions[instructionKey(activeProfile.id, id)] ?? profileTailored?.user_instructions ?? (!item.profileId || item.profileId === activeProfile.id ? item.user_instructions || "" : ""),
           is_deep_tailored: profileTailored?.is_deep_tailored ?? (item.profileId === activeProfile.id ? item.is_deep_tailored : undefined),
-          tailor_report: profileTailored?.tailor_report ?? (item.profileId === activeProfile.id ? item.tailor_report : undefined),
+          tailor_report: compact ? undefined : profileTailored?.tailor_report ?? (item.profileId === activeProfile.id ? item.tailor_report : undefined),
           ats_score_check: profileTailored?.ats_score_check,
-          cv_quality: profileTailored?.cv_quality,
-          cv_english_quality: profileTailored?.cv_english_quality,
+          cv_quality: compact ? undefined : profileTailored?.cv_quality,
+          cv_english_quality: compact ? undefined : profileTailored?.cv_english_quality,
           portal: item.portal || (isImported ? "external-url" : "linkedin-search"),
           is_imported: isImported,
           imported: isImported,
@@ -2279,7 +2353,18 @@ serve({
           imported_by_profiles: item.imported_by_profiles || (isImported ? [item.profileId || activeProfile.id] : undefined),
           source: item.source || (isImported ? "Instant URL Import" : undefined)
         };
-      });
+      };
+      const jobsList: ReturnType<typeof buildJob>[] = [];
+      let yieldAt = performance.now() + 16;
+      for (const [index, candidate] of candidates.entries()) {
+        if (refreshScores && performance.now() >= yieldAt) {
+          await Bun.sleep(0);
+          if (req.signal.aborted) return new Response(null, { status: 204 });
+          yieldAt = performance.now() + 16;
+        }
+        jobsList.push(buildJob(candidate, index));
+      }
+      if (scoreCache && refreshScores) saveFeedScores(scoreCache);
 
       // Keep different posting URLs separate even when the company and title match.
       const uniqueJobsMap = new Map<string, any>();
@@ -2313,6 +2398,7 @@ serve({
               cv_quality: cvOwner.cv_quality,
               cv_english_quality: cvOwner.cv_english_quality,
               tailor_report: cvOwner.tailor_report,
+              details_revision: cvOwner.details_revision,
             } : {}),
             id: (existing.id?.startsWith("ext_") ? existing.id : job.id?.startsWith("ext_") ? job.id : (existing.id || job.id)),
             user_instructions: existing.id?.startsWith("ext_") || !job.id?.startsWith("ext_") ? existing.user_instructions : job.user_instructions,
@@ -2324,7 +2410,7 @@ serve({
             status: mergedStatus,
             cv_file: mergedCvFile,
             cover_file: mergedCoverFile,
-            full_jd: mergedCvFile ? cvOwner.full_jd : mergedFullJd,
+            full_jd: compact ? undefined : mergedCvFile ? cvOwner.full_jd : mergedFullJd,
             is_hybrid: Boolean(existing.is_hybrid || job.is_hybrid),
             requires_sc: Boolean(existing.requires_sc || job.requires_sc)
           });
@@ -2348,7 +2434,7 @@ serve({
         return (b.fit_score || 0) - (a.fit_score || 0);
       });
 
-      if (seenMutated) {
+      if (seenMutated && !compact && !jobId) {
         try {
           saveSeenJobs(seen);
         } catch (e) {
@@ -2357,8 +2443,11 @@ serve({
       }
 
       return new Response(JSON.stringify({
-        jobs: uniqueJobsList,
+        jobs: refreshScores ? uniqueJobsList.map(({ id, details_revision, fit_score, baseline_score, base_cv_score, tailored_score, fit_verdict, key_skills }) => ({
+          id, details_revision, fit_score, baseline_score, base_cv_score, tailored_score, fit_verdict, key_skills,
+        })) : uniqueJobsList,
         total: uniqueJobsList.length,
+        scoring_pending: compact && uniqueJobsList.some(job => job.fit_score === null),
         activeProfile: {
           id: activeProfile.id,
           name: activeProfile.name,

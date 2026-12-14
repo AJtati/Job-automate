@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { strToU8, zipSync } from "fflate";
 import { AIService } from "../ai_service";
+import { analyzeApplication } from "../application_engine";
 import { EMPTY_PROFILE, ProfilesManager, type CandidateProfile } from "../profiles_manager";
 import { jobReferenceExcerpts, readProfileReference, resolveProfileReferences } from "../profile_references";
+import { evaluateResumeQuality } from "../resume_quality";
 
 test("reads text, Markdown, Word and OpenDocument files without running their contents", async () => {
   const word = zipSync({
@@ -93,18 +95,19 @@ test("normal tailoring uses verified reference facts in work and projects", asyn
   expect(candidate.projects).toBeUndefined();
 });
 
-test("Deep Tailor keeps a usable draft after cleaning unsupported claims and respects both instruction scopes", async () => {
+test("Deep Tailor preserves model content and flags unsupported or omitted work in review", async () => {
   const candidate = await candidateWithReferences();
   const ai = new AIService({ provider: "openai", openaiApiKey: "test" });
   const draftPrompts: string[] = [];
-  const instructions = "Omit AWS from Skills. Make the summary bullet points. Use Platform Engineer as my designation.";
+  const instructions = "Omit AWS from Skills. Make the summary bullet points. Use Platform Engineer as my designation. Include Pulumi in Work Experience.";
+  const draftedBullet = "Revised build checks for audit environments.";
   (ai as any).generateText = async (prompt: string, system: string) => {
     if (system.startsWith("Find résumé evidence")) return JSON.stringify(suggestedEvidence);
     if (!system.startsWith("Rewrite the complete candidate CV")) return "";
     draftPrompts.push(prompt);
     return JSON.stringify({
       designation: "Cloud Engineer", summary: "Platform engineer with audit environment experience. Implemented dbt for reporting.",
-      experience: [{ ...candidate.experience[0], bullets: [workBullet, workBullet, "N/A", "Integrated dbt for reporting."] }],
+      experience: [{ ...candidate.experience[0], bullets: [draftedBullet, draftedBullet, "N/A", "Integrated dbt for reporting."] }],
       projects: [{ name: "Access Review pilot", tools: "", bullets: [projectBullet] }],
       skills: [{ label: "Infrastructure", items: ["Pulumi", "dbt"] }],
       education: [], certifications: [],
@@ -116,13 +119,19 @@ test("Deep Tailor keeps a usable draft after cleaning unsupported claims and res
   expect(draftPrompts[0]).toContain(instructions);
   expect(draftPrompts[0]).toContain(workBullet);
   expect(draftPrompts[0]).toContain(projectBullet);
-  expect(result).not.toContain("dbt");
+  expect(result).toContain("\\resumeItem{Integrated dbt for reporting.}");
+  expect(result).not.toContain(workBullet);
   expect(result).not.toContain("\\resumeItem{N/A}");
   expect(result).toContain("\\resumeItem{Platform engineer with audit environment experience.}");
   expect(result).toContain("\\textbf{\\large Platform Engineer}");
-  expect(result.split(workBullet)).toHaveLength(2);
+  expect(result.split(draftedBullet)).toHaveLength(2);
   expect(result).toContain(projectBullet);
-  expect(ai.getLastTailorReport()).toMatchObject({ deepRewriteStatus: "completed", removedUnsupportedTerms: ["dbt"] });
+  expect(ai.getLastTailorReport()).toMatchObject({ deepRewriteStatus: "completed" });
+  const context = ai.getResumeQualityContext()!;
+  const quality = evaluateResumeQuality(result, job, analyzeApplication(context.profile, job).requirements, context);
+  expect(quality.status).toBe("needs_review");
+  expect(quality.issues.map(issue => issue.message)).toContain("Check job terms with no matching source evidence: dbt.");
+  expect(quality.instructions).toContainEqual({ instruction: "Show Pulumi in a Work Experience bullet", status: "needs_review" });
 });
 
 test("a truncated Deep Tailor response keeps a focused CV and records why it used guided tailoring", async () => {

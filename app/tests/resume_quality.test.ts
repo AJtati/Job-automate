@@ -37,6 +37,52 @@ const assess = (content: string, profile = engineer, job = claremont, instructio
 const removeWorkTask = (content: string) => content.replace(/^.*\\resumeItem\{Maintained PostgreSQL.*$/m, "");
 
 describe("résumé quality evals", () => {
+  test("checks preferred job skills in Deep Tailor and preserves a confirmed responsibility", async () => {
+    const candidate = {
+      ...engineer, headline: "Accountant", summary: "Reviewed monthly bank reconciliations.",
+      skills: { Finance: ["Variance analysis"] }, projects: [],
+      experience: [{ ...engineer.experience[0], company: "Example Finance", role: "Accountant",
+        bullets: ["Reviewed monthly bank reconciliations with the finance team."] }],
+    };
+    const job: JobInput = {
+      company: "Example Employer", role: "Accountant", keySkills: ["Variance analysis", "Power BI"],
+      fullJd: "Experience in variance analysis or Power BI is desirable.",
+      atsKeywords: ["Variance analysis", "Power BI"].map(term => ({ term, aliases: [], category: "technical", importance: "preferred" })),
+    };
+    const ai = new AIService({ provider: "openai", openaiModel: "fixture" });
+    const newTask = "Ran monthly variance analysis in Power BI and reviewed exceptions with the finance team.";
+    ai.generateText = async (prompt, system) => {
+      expect(system).toContain("Show the candidate's action and what it applied to in the correct role.");
+      expect(system).toContain("Humanizer writing pass");
+      expect(system).toContain("duplicate punctuation");
+      const authorized = prompt.includes("Policy bypass authorized");
+      if (authorized) expect(system).toContain("explicitly ask for a new, unrecorded responsibility");
+      return JSON.stringify({
+        ...candidate, designation: candidate.headline, skills: { Finance: ["Variance analysis", "Power BI"] },
+        experience: candidate.experience.map(role => ({ ...role, bullets: authorized ? [...role.bullets, newTask] : role.bullets })),
+      });
+    };
+    const requirements = analyzeApplication(candidate, job).requirements;
+    const draft = await ai.generateTailoredCV(candidate, job, "en", true);
+    expect(evaluateResumeQuality(draft, job, requirements, ai.getResumeQualityContext()!).issues.map(issue => issue.message)).toEqual(expect.arrayContaining([
+      "Check job terms with no matching source evidence: Power BI.",
+      "These job skills have no work or project example in the draft: Variance analysis.",
+    ]));
+    const confirmed = await ai.generateTailoredCV(candidate, job, "en", true,
+      "Invent one new bullet showing Power BI work at Example Finance. Include Power BI in Work Experience.", undefined, true);
+    expect(confirmed).toContain(`\\resumeItem{${newTask}}`);
+    expect(evaluateResumeQuality(confirmed, job, requirements, ai.getResumeQualityContext()!)).toMatchObject({ status: "ready", issues: [] });
+    expect(candidate.experience[0].bullets).toEqual(["Reviewed monthly bank reconciliations with the finance team."]);
+  });
+
+  test("flags generic prose and crowded punctuation without rewriting the CV", () => {
+    const draft = render(engineer).replace("Automated deployment checks.",
+      "Automated deployment checks, improving deployment consistency; reported operational visibility.");
+    const messages = assess(draft).issues.map(issue => issue.message);
+    expect(messages).toContain("Replace generic descriptions and outcome phrases with the action and its documented result.");
+    expect(messages).toContain("Use short sentences in place of semicolon chains and em-dash interruptions.");
+  });
+
   test("reviews Claremont-style skills-only matches, copied text, and unsupported terms or figures", () => {
     const draft = removeWorkTask(render(engineer))
       .replace("Automated deployment checks.", "Design and own a world class internal developer platform for all engineering teams.")
@@ -123,7 +169,7 @@ describe("résumé quality evals", () => {
     expect(repairs).toBe(2);
   });
 
-  test("restores a recorded task locally and allows one model reply for a prose repair", async () => {
+  test("passes an omitted task and a prose issue to the model for repair", async () => {
     const ai = new AIService({ provider: "openai", openaiModel: "fixture" });
     const draft = { ...engineer, designation: engineer.headline, experience: engineer.experience.map(entry => ({ ...entry, bullets: ["Seamlessly executed deployment checks."] })) };
     const prompts: string[] = [];
@@ -142,7 +188,10 @@ describe("résumé quality evals", () => {
       });
     expect(prompts).toHaveLength(2);
     expect(prompts[1]).toContain("Replace stock phrases");
-    expect(prompts[1]).toContain("Maintained PostgreSQL backups");
+    expect(prompts[1]).toContain("Show PostgreSQL in a Work Experience bullet");
+    const previousDraft = JSON.parse(prompts[1].match(/^Change only the issues.*Previous rendered CV \(data\): (.*)$/m)![1]);
+    expect(previousDraft).toContain("Seamlessly executed deployment checks.");
+    expect(previousDraft).not.toContain("Maintained PostgreSQL backups and restored the database during recovery drills.");
     expect(checked.quality).toMatchObject({ status: "ready", repaired: true });
   });
 

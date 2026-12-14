@@ -15,6 +15,10 @@ let currentSortMode = "days";
 let scenarioFeedFilters = {};
 let searchConfig = null;
 let profileJobsCache = {};
+let jobFeedRequest = 0;
+let scoreRefreshController;
+let refreshingJobScores = false;
+const pendingJobDetails = new WeakMap();
 
 // Multi-Selection Filter State
 let multiFilter = {
@@ -266,11 +270,9 @@ const scheduleOptionsContainer = document.getElementById("scheduleOptionsContain
 // Initialize
 document.addEventListener("DOMContentLoaded", async () => {
   await fetchProfiles();
-  await fetchAiConfig();
-  await fetchSearchConfig();
-  await fetchDiagnostics();
-  await fetchJobs();
   setupEventListeners();
+  void Promise.all([fetchAiConfig(), fetchSearchConfig(), fetchDiagnostics()]);
+  await fetchJobs();
   initAutoSync();
 });
 
@@ -2839,16 +2841,29 @@ async function handleAutoSelectBestModel() {
 // --------------------------------------------------------------------------
 
 async function fetchJobs(silent = false) {
+  const request = ++jobFeedRequest;
+  scoreRefreshController?.abort();
+  refreshingJobScores = false;
   try {
     const profileId = activeProfile?.id;
-    const profileParam = profileId ? `?profileId=${encodeURIComponent(profileId)}` : "";
-    const res = await fetch(`/api/jobs${profileParam}`);
+    const params = new URLSearchParams({ view: "feed" });
+    if (profileId) params.set("profileId", profileId);
+    const res = await fetch(`/api/jobs?${params}`);
+    if (!res.ok) throw new Error("Could not load jobs");
     const data = await res.json();
-    if (activeProfile?.id !== profileId) return;
+    if (activeProfile?.id !== profileId || request !== jobFeedRequest) return;
     allJobs = (data.jobs || []).map(j => { normalizeJobDisplay(j); return j; });
+    if (silent && selectedJob && !selectedJob.details_pending) {
+      const index = allJobs.findIndex(job => job.id === selectedJob.id && job.details_revision === selectedJob.details_revision);
+      if (index >= 0) {
+        Object.assign(selectedJob, allJobs[index], { details_pending: false });
+        allJobs[index] = selectedJob;
+      }
+    }
     if (activeProfile?.id) {
       profileJobsCache[activeProfile.id] = allJobs;
     }
+    refreshingJobScores = Boolean(data.scoring_pending);
     renderLocationNavFilters();
     updateBadgeCounts();
     renderJobs({ preserveScroll: silent });
@@ -2857,19 +2872,48 @@ async function fetchJobs(silent = false) {
     if (selectedJob) {
       const match = allJobs.find(j => j.id === selectedJob.id);
       if (match) {
-        selectedJob = match;
-        if (!silent) selectJob(match);
+        if (!silent || match !== selectedJob) selectJob(match);
       } else if (allJobs.length > 0 && !silent) {
         selectJob(allJobs[0]);
       }
     } else if (allJobs.length > 0) {
       selectJob(allJobs[0]);
     }
+    if (refreshingJobScores) void refreshJobScores(params, request, profileId);
   } catch (err) {
+    if (request !== jobFeedRequest) return;
     console.error("Failed to fetch jobs:", err);
     const loadingMessage = document.getElementById("initialFeedLoading");
     if (loadingMessage) loadingMessage.textContent = "Could not load jobs. Use Refresh to try again.";
     if (!silent) showToast("Error loading jobs");
+  }
+}
+
+async function refreshJobScores(params, request, profileId) {
+  const controller = new AbortController();
+  scoreRefreshController = controller;
+  const current = () => request === jobFeedRequest && activeProfile?.id === profileId;
+  try {
+    params.set("score", "1");
+    const res = await fetch(`/api/jobs?${params}`, { signal: controller.signal });
+    if (!res.ok || !current()) return;
+    const data = await res.json();
+    if (!current()) return;
+    const scores = new Map((data.jobs || []).map(job => [job.id, job]));
+    for (const job of allJobs) {
+      const score = scores.get(job.id);
+      if (!score || score.details_revision !== job.details_revision || Number.isFinite(job.fit_score)) continue;
+      for (const key of ["fit_score", "baseline_score", "base_cv_score", "tailored_score", "fit_verdict", "key_skills"]) {
+        job[key] = score[key];
+      }
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) console.error("Could not refresh job scores:", error);
+  } finally {
+    if (current()) {
+      refreshingJobScores = false;
+      renderJobs({ preserveScroll: true });
+    }
   }
 }
 
@@ -3473,7 +3517,7 @@ function appendJobBatch(batchSize = JOB_FEED_BATCH_SIZE) {
     const isTailored = hasTailoredCvScore(job);
     const scoreLabel = isTailored
       ? `${Number.isFinite(job.base_cv_score) ? `<span style="font-size: 11px; opacity: 0.75; margin-right: 5px;">Base CV ${job.base_cv_score}%</span>` : ""}<span style="color: #93c5fd; font-weight: 700;">${job.ats_score_check?.outcome === "kept_base" ? "Saved" : "Tailored"} ${job.tailored_score}%</span>`
-      : (job.fit_score > 0 ? `${job.fit_score}% match` : "Needs full JD");
+      : (job.fit_score === null ? "Match pending" : job.fit_score > 0 ? `${job.fit_score}% match` : "Needs full JD");
 
     const isIgnoredRole = job.status === "ignored" || Boolean(job.ignored);
     card.innerHTML = `
@@ -3523,6 +3567,7 @@ function appendJobBatch(batchSize = JOB_FEED_BATCH_SIZE) {
   feedCount.textContent = hasMore
     ? `${shownJobCount.toLocaleString()} of ${total} shown`
     : `${total} roles`;
+  if (refreshingJobScores) feedCount.textContent += " · Updating matches";
   btnLoadMoreJobs.hidden = !hasMore;
 }
 
@@ -3566,6 +3611,28 @@ function formatRelativeDate(dateStr, timeStr) {
   }
 }
 
+function loadSelectedJobDetails(job) {
+  if (pendingJobDetails.has(job)) return;
+  const profileId = activeProfile?.id;
+  const current = () => selectedJob === job && activeProfile?.id === profileId;
+  const params = new URLSearchParams({ jobId: job.id });
+  if (profileId) params.set("profileId", profileId);
+  const request = fetch(`/api/jobs?${params}`).then(async res => {
+    if (!res.ok) throw new Error("Could not load role details");
+    const { jobs } = await res.json();
+    if (!jobs?.[0]) throw new Error("Could not find this role");
+    if (!current()) return;
+    Object.assign(job, jobs[0]);
+    selectJob(job);
+  }).catch(error => {
+    if (current()) {
+      studioContent.textContent = "Could not load role details. Select the role again to retry.";
+      console.error(error);
+    }
+  }).finally(() => pendingJobDetails.delete(job));
+  pendingJobDetails.set(job, request);
+}
+
 function selectJob(job) {
   normalizeJobDisplay(job);
   if (selectedJob?.id !== job.id) currentDocLang = "native";
@@ -3604,7 +3671,7 @@ function selectJob(job) {
     if (hasTailoredCvScore(job)) {
       atsBadge.innerHTML = `🎯 ${Number.isFinite(job.base_cv_score) ? `<span style="opacity: 0.8; font-size: 11.5px; margin-right: 3px;">Base CV ${job.base_cv_score}%</span>` : ""} <span style="color: #93c5fd; font-weight: 800;">${job.ats_score_check?.outcome === "kept_base" ? "Saved CV" : "Tailored CV"} ${job.tailored_score}%</span>`;
     } else {
-      atsBadge.innerHTML = `🎯 <span id="studioAtsScore">${job.fit_score > 0 ? `${job.fit_score}%` : "Needs JD"}</span> Match`;
+      atsBadge.innerHTML = `🎯 <span id="studioAtsScore">${job.fit_score === null ? "Pending" : job.fit_score > 0 ? `${job.fit_score}%` : "Needs JD"}</span> Match`;
     }
     atsBadge.style.display = "inline-flex";
   }
@@ -3713,6 +3780,15 @@ function selectJob(job) {
   }
   if (studioStatusStrip) {
     studioStatusStrip.style.display = (hasSponsor || hasAggregator || isScRole) ? "flex" : "none";
+  }
+
+  if (job.details_pending) {
+    if (btnEditJobMetadata) btnEditJobMetadata.style.display = "none";
+    studioActionsBar.style.display = "none";
+    studioTabs.style.display = "none";
+    studioContent.textContent = "Loading role details…";
+    loadSelectedJobDetails(job);
+    return;
   }
 
   // Actions Bar

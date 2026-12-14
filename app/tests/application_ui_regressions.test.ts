@@ -45,6 +45,31 @@ function pendingBrowser(fetchPath: string, first = posting("a"), second = postin
 }
 
 describe("application workspace races", () => {
+  test("role detail requests cannot refresh a selection after a profile switch", async () => {
+    const first = { ...posting("a"), details_pending: true };
+    const other = { ...posting("a"), details_pending: true };
+    const selected: unknown[] = [];
+    let finish!: (value: Response) => void;
+    const browser = createContext({
+      selectedJob: first, activeProfile: profile, pendingJobDetails: new WeakMap(), URLSearchParams,
+      selectJob: (job: unknown) => selected.push(job), studioContent: {}, console,
+      fetch(path: string) {
+        expect(path).toBe("/api/jobs?jobId=a&profileId=alex");
+        return new Promise<Response>(resolve => { finish = resolve; });
+      },
+    });
+    runInContext(uiFunctions("function loadSelectedJobDetails(", "function selectJob("), browser);
+    runInContext("loadSelectedJobDetails(selectedJob)", browser);
+    const pending = browser.pendingJobDetails.get(first);
+    browser.activeProfile = anotherProfile;
+    browser.selectedJob = other;
+    finish(response({ jobs: [{ ...first, details_pending: false, full_jd: "Description for Alex." }] }));
+    await pending;
+    expect(selected).toEqual([]);
+    expect(browser.selectedJob).toBe(other);
+    expect(other).not.toHaveProperty("full_jd");
+  });
+
   test("Scenario edits update the original job and leave a more recently saved instruction intact", async () => {
     const { browser, calls, controls, first, second, finish } = pendingBrowser("/api/ai/scenario");
     runInContext(uiFunctions("async function runScenarioPrompt(", "let providerModelsCache"), browser);

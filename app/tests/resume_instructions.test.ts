@@ -465,7 +465,8 @@ describe("job-specific resume instructions", () => {
       expect(containsResumeTerm(section(source, "Summary"), term)).toBe(true);
     }
     const technical = section(source, "Technical Skills");
-    for (const term of ["PostgreSQL", "API", "API Gateway", "AWS Bedrock", "Agile", "Collaboration", "Ownership"]) expect(technical).toContain(term);
+    for (const term of ["PostgreSQL", "Agile", "Collaboration", "Ownership"]) expect(technical).toContain(term);
+    expect(technical).not.toMatch(/\bAPI\b|AWS Bedrock/);
     expect(service.getLastTailorReport()?.unplacedExperienceKeywords).toEqual(["PostgreSQL", "api", "api-gateway", "aws-bedrock"]);
 
     const fact = "At IBM, add this responsibility: I maintained PostgreSQL databases behind the internal API Gateway.";
@@ -1058,14 +1059,30 @@ test("saves posting and profile instructions before tailoring and retains them a
     const save = (jobId: string, instructions: string, profileId = profile.id) =>
       post("/api/jobs/instructions", { jobId, profileId, instructions });
     const jobs = async (profileId = profile.id) => (await (await fetch(`${origin}/api/jobs?profileId=${profileId}`)).json()).jobs;
+    const compactFeed = (suffix = "", profileId = profile.id) =>
+      fetch(`${origin}/api/jobs?view=feed&profileId=${profileId}${suffix}`).then(response => response.json());
     const draft = (jobId: string, deepTailor = true) => post("/api/tailor", { jobId, profileId: profile.id, deepTailor });
     expect((await save("first", bulletRequest)).ok).toBe(true);
     expect((await save("second", omitRequest)).ok).toBe(true);
     expect((await save("first", "Different candidate instructions", secondProfile.id)).ok).toBe(true);
     expect((await save("missing", "Keep failed draft")).ok).toBe(true);
     expect((await draft("missing")).status).toBe(422);
+    const firstFeed = await compactFeed();
+    expect(firstFeed.scoring_pending).toBe(true);
+    expect(firstFeed.jobs.find(item => item.id === "first")).toMatchObject({ title: job.role, fit_score: null, details_pending: true });
+    expect(firstFeed.jobs.every(item => !("analysis" in item) && !("full_jd" in item))).toBe(true);
+    const detail = await fetch(`${origin}/api/jobs?profileId=${profile.id}&jobId=first`).then(response => response.json());
+    expect(detail.jobs).toHaveLength(1);
+    expect(detail.jobs[0]).toMatchObject({ full_jd: job.fullJd, user_instructions: bulletRequest, details_pending: false });
+    const scored = await compactFeed("&score=1");
+    expect(scored.scoring_pending).toBe(false);
+    expect(scored.jobs.find(item => item.id === "first").fit_score).toBe(detail.jobs[0].fit_score);
+    expect((await compactFeed("", secondProfile.id)).scoring_pending).toBe(true);
     await stopServer();
     origin = await startServer();
+    const reopened = await compactFeed();
+    expect(reopened.scoring_pending).toBe(false);
+    expect(reopened.jobs.find(item => item.id === "first").fit_score).toBe(detail.jobs[0].fit_score);
     const feed = await jobs();
     expect(feed.find(item => item.id === "first").user_instructions).toBe(bulletRequest);
     expect(feed.find(item => item.id === "second").user_instructions).toBe(omitRequest);
@@ -1337,6 +1354,9 @@ describe("policy bypass detection and resilient draft parsing", () => {
       "replace everything aws to azure , so that it looks like I’m a prper azure devops engineer, rewrite complete resume roles and responsibilities use AI to rewrite whole content and make it complete azure engineer"
     );
     expect(bypass.length).toBeGreaterThanOrEqual(2);
+    expect(detectPolicyBypassReasons("Invent one new bullet showing how I used Power BI.")).toHaveLength(1);
+    expect(detectPolicyBypassReasons("Write a responsibility as if I handled payroll.")).toHaveLength(1);
+    expect(detectPolicyBypassReasons("Do not invent new work bullets. Rewrite my existing bullets in plain English.")).toEqual([]);
     expect(detectPolicyBypassReasons("Focus summary on Kubernetes upgrades. Add Pega CSA certification. Remove CKA.")).toEqual([]);
   });
 

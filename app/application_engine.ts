@@ -844,19 +844,17 @@ export function buildGroundedSummary(
   }
   if (recent?.company?.trim() && recent?.role?.trim()) {
     sentences.push(isGerman
-      ? `Zuletzt dokumentierte Position: ${recent.role} bei ${recent.company}.`
-      : `Most recent recorded role: ${recent.role} at ${recent.company}.`);
+      ? `${recent.role} bei ${recent.company}.`
+      : `${recent.role} at ${recent.company}.`);
   }
   const sourceBullets = (recent?.bullets || []).filter(Boolean).slice(0, 2);
   if (sourceBullets.length) {
-    sentences.push(isGerman
-      ? `Ausgewählte Belege: ${sourceBullets.join(" ")}`
-      : `Selected evidence: ${sourceBullets.join(" ")}`);
+    sentences.push(...sourceBullets.map(bullet => /[.!?]$/.test(bullet) ? bullet : `${bullet}.`));
   }
   if (relevantSkills.length) {
     sentences.push(isGerman
-      ? `Dokumentierte Kenntnisse: ${relevantSkills.join(", ")}.`
-      : `Relevant documented skills: ${relevantSkills.join(", ")}.`);
+      ? `Kenntnisse in ${relevantSkills.join(", ")}.`
+      : `Skills include ${relevantSkills.join(", ")}.`);
   }
 
   let baseSummary = sentences.join(" ");
